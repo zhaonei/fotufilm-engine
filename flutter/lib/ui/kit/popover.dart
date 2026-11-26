@@ -350,13 +350,30 @@ AnchoredOverlay showModal(BuildContext context, Widget Function(VoidCallback clo
           child: FadeTransition(opacity: shown, child: const ColoredBox(color: Color(0x66000000))),
         ),
       ),
-      Center(
-        child: FadeTransition(
-          opacity: shown,
-          child: still
-              ? builder(close)
-              : ScaleTransition(
-                  scale: Tween(begin: .96, end: 1.0).animate(shown), child: builder(close)),
+      // The keyboard takes the bottom of the window with it: a card centred in the whole window
+      // had its buttons under the keys while a name was being typed.
+      Padding(
+        padding: EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(context).bottom),
+        child: Center(
+          // A card never draws past the window, whatever size it asks for: a phone draws the editor
+          // at 1/1.25 and scales it up, and a dialog sized for the desktop used to lose its bottom
+          // edge -- its buttons with it -- off the screen.
+          child: Padding(
+            padding: const EdgeInsets.all(12),
+            child: ConstrainedBox(
+              constraints: BoxConstraints(
+                maxWidth: MediaQuery.sizeOf(context).width - 24,
+                maxHeight: MediaQuery.sizeOf(context).height - 24,
+              ),
+              child: FadeTransition(
+                opacity: shown,
+                child: still
+                    ? builder(close)
+                    : ScaleTransition(
+                        scale: Tween(begin: .96, end: 1.0).animate(shown), child: builder(close)),
+              ),
+            ),
+          ),
         ),
       ),
     ]),

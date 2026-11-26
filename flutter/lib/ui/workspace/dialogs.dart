@@ -21,8 +21,13 @@ class DialogCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final palette = Palette.of(context);
+    // A phone draws the editor at 1/1.25 of its size and scales it up, so a card sized to the
+    // desktop's 440 or 520 is wider than the window: the buttons on its right, and everything
+    // under a card taller than the window, went off the screen where nothing could reach them.
+    final room = MediaQuery.sizeOf(context);
     return Container(
-      width: width,
+      width: width.clamp(0, room.width - 32).toDouble(),
+      constraints: BoxConstraints(maxHeight: room.height - 48),
       padding: const EdgeInsets.all(24),
       decoration: BoxDecoration(
         color: palette.dark ? const Color(0xFF222222) : const Color(0xFFFFFFFF),
@@ -38,14 +43,22 @@ class DialogCard extends StatelessWidget {
             Text(title,
                 style: editorText(context, size: TextSizes.dialog, weight: FontWeight.w700)),
             const SizedBox(height: 14),
-            ...children,
-            const SizedBox(height: 18),
-            Row(mainAxisAlignment: MainAxisAlignment.end, children: [
-              for (var i = 0; i < actions.length; i++) ...[
-                if (i > 0) const SizedBox(width: 8),
-                actions[i],
-              ],
-            ]),
+            // The body scrolls and the buttons stay on the card's bottom edge, so a body taller
+            // than the window never takes its buttons with it.
+            Flexible(
+              child: SingleChildScrollView(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: children,
+                ),
+              ),
+            ),
+            if (actions.isNotEmpty) ...[
+              const SizedBox(height: 18),
+              // A wrap, not a row: five buttons do not fit a phone's width and a row would draw
+              // the last of them past the card.
+              Wrap(alignment: WrapAlignment.end, spacing: 8, runSpacing: 8, children: actions),
+            ],
           ],
         ),
       ),

@@ -83,10 +83,6 @@ class _SectionsDialogState extends State<_SectionsDialog> {
         title: widget.preset ? 'Save Preset' : 'Copy Settings',
         width: 520,
         actions: [
-          PillButton('Check All',
-              onPressed: () => setState(() => _sections = [for (final s in presets.allSections) s.id])),
-          PillButton('Check None', onPressed: () => setState(() => _sections = [])),
-          const Spacer(),
           PillButton('Cancel', onPressed: widget.onClose),
           PillButton(widget.preset ? 'Save' : 'Copy',
               variant: ButtonVariant.accent, onPressed: _ready ? _confirm : null),
@@ -108,6 +104,16 @@ class _SectionsDialogState extends State<_SectionsDialog> {
             ],
             const SizedBox(height: 16),
           ],
+          // Beside the sections rather than beside the buttons: five buttons do not fit a phone's
+          // width, and Save must never be the one that wraps off the card.
+          Row(children: [
+            PillButton('Check All',
+                onPressed: () => setState(() => _sections = [for (final s in presets.allSections) s.id])),
+            const SizedBox(width: 8),
+            PillButton('Check None', onPressed: () => setState(() => _sections = [])),
+            const Spacer(),
+          ]),
+          const SizedBox(height: 12),
           // The inspector's sections under their tabs' titles: Film, Lens, Light & Color, Print,
           // Frame.
           Wrap(spacing: 24, runSpacing: 16, children: [
@@ -234,15 +240,19 @@ class _PresetsDialogState extends State<_PresetsDialog> {
     return DialogCard(
       title: 'Presets',
       actions: [
-        PillButton('Import Looks…', onPressed: () => importLooks(context, editor)),
-        PillButton('Export All…',
-            onPressed: presets.list.isEmpty
-                ? null
-                : () => presets.export([for (final p in presets.list) p.id])),
-        const Spacer(),
         PillButton('Done', variant: ButtonVariant.accent, onPressed: widget.onClose),
       ],
       children: [
+        // Above the list rather than beside Done: on a phone the three buttons in one row put the
+        // last of them past the card's edge.
+        Wrap(spacing: 8, runSpacing: 8, children: [
+          PillButton('Import Looks…', onPressed: () => importLooks(context, editor)),
+          PillButton('Export All…',
+              onPressed: presets.list.isEmpty
+                  ? null
+                  : () => presets.export([for (final p in presets.list) p.id])),
+        ]),
+        const SizedBox(height: 10),
         if (presets.list.isEmpty) const Note('No presets yet.'),
         ConstrainedBox(
           constraints: const BoxConstraints(maxHeight: 320),
