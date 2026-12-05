@@ -20,6 +20,7 @@ import 'debug/log_tape.dart';
 import 'model/catalogue.dart';
 import 'model/cef_profile.dart';
 import 'model/editor.dart';
+import 'model/panel_session.dart';
 import 'ui/kit/icons.dart';
 import 'ui/workspace/picture.dart';
 
@@ -48,15 +49,20 @@ Future<void> main(List<String> arguments) async {
     LogTape.record('uncaught: $error\n$stack', urgent: true);
     return true;
   };
-  final (catalogue, _, _, settings) =
-      await (Catalogue.load(), IconLibrary.load(), ColourConversion.load(), AppSettings.load())
-          .wait;
-  // What the previous desktop app kept comes over before the features read their settings.
-  importCefProfile(settings);
+  final (catalogue, _, _, settings, panel) = await (
+    Catalogue.load(),
+    IconLibrary.load(),
+    ColourConversion.load(),
+    AppSettings.load(),
+    HostWindow.panelRequest(),
+  ).wait;
+  // What the previous desktop app kept comes over before the features read their settings;
+  // hidden plug-in sessions skip migration and interactive background checks.
+  if (panel == null) importCefProfile(settings);
   final editor = EditorModel(catalogue, settings: settings);
   final boundary = GlobalKey();
   runApp(RepaintBoundary(key: boundary, child: FotufilmApp(editor: editor)));
-  await editor.start();
+  await editor.start(headless: panel != null);
   await _tidyScratch();
   _lifecycle = AppLifecycleListener(
     onDetach: () {
@@ -65,6 +71,7 @@ Future<void> main(List<String> arguments) async {
     },
     onPause: () => unawaited(_tidyScratch()),
   );
+  if (panel != null) await PanelSession(editor, panel).run();
   unawaited(resolveCefEdits(editor));
   // A browser engine answers in sRGB; the desktop engine's Display P3 is converted for drawing.
   ColourConversion.enabled = editor.engine?.picturesAreDisplayP3 ?? true;

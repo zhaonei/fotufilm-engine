@@ -36,8 +36,10 @@ import 'pipeline.dart';
 import 'plugins.dart';
 import 'presets.dart';
 import 'print_frame.dart';
+import 'print_timing.dart';
 import 'tone_curve.dart';
 import 'renderer.dart';
+import 'round_trip.dart';
 import 'selective.dart';
 import 'settings.dart';
 import 'startup.dart';
@@ -52,6 +54,7 @@ export 'film_types.dart';
 export 'gallery.dart';
 export 'photo_library.dart';
 export 'photo_strip.dart';
+export 'round_trip.dart';
 export 'settings.dart';
 export 'view.dart';
 export 'video.dart';
@@ -83,7 +86,8 @@ class EditorModel extends ChangeNotifier implements RenderHost {
       : settings = settings ?? AppSettings.memory() {
     // The features attach now: they add to the render options before anything develops, and
     // listen to edits before the first one.
-    [crop, selective, pipeline, negatives, printFrame, keptEdits, auto, library, video, gallery];
+    [crop, selective, pipeline, negatives, printFrame, printTiming, keptEdits, auto, library, video, gallery,
+      roundTrips];
   }
 
   /// The crop tool (crop.dart).
@@ -97,6 +101,9 @@ class EditorModel extends ChangeNotifier implements RenderHost {
   /// Export, Export All, Export Original and Copy Photo (export.dart).
   late final exporter = ExportTool(this);
 
+  /// Photographs another app sent to be developed and takes back (round_trip.dart).
+  late final roundTrips = RoundTrips(this);
+
   /// Preferences and remembered things, kept on this device.
   final AppSettings settings;
 
@@ -106,6 +113,7 @@ class EditorModel extends ChangeNotifier implements RenderHost {
   late final presets = Presets(this);
   late final keptEdits = KeptEdits(this);
   late final auto = AutoAdjustment(this);
+  late final printTiming = PrintTimingTool(this);
   late final filmSuggestion = FilmSuggestion(this);
   EngineConnection? engine;
   NativePresenter? presenter;
@@ -309,14 +317,15 @@ class EditorModel extends ChangeNotifier implements RenderHost {
 
   // ── Start-up ──────────────────────────────────────────────────────────────────────────────
 
-  Future<void> start() async {
+  Future<void> start({bool headless = false}) async {
+    if (headless) filmSuggestion.paused = true;
     try {
       startup.value = StartupState.connecting;
       final engine = await connectEngine();
       startup.value = StartupState.loadingFilms;
       await loadStocks(engine);
       final address = engine.address;
-      if (address != null) presenter = await NativePresenter.attach(address);
+      if (address != null && !headless) presenter = await NativePresenter.attach(address);
       this.engine = engine;
       renderer = Renderer(engine: engine, catalogue: catalogue, host: this, presenter: presenter);
       // A screen with more or less light above white takes the photograph developed for it.
@@ -327,7 +336,7 @@ class EditorModel extends ChangeNotifier implements RenderHost {
       startup.value = StartupState.failed;
     }
     notifyListeners();
-    if (engine != null) {
+    if (engine != null && !headless) {
       filmPacks.launch();
       plugins.launch();
       updates.launch();
@@ -359,7 +368,9 @@ class EditorModel extends ChangeNotifier implements RenderHost {
   // ── Opening and closing ───────────────────────────────────────────────────────────────────
 
   /// Opens photographs the system named by path (the Finder, the command line, the driver); one
-  /// brings its folder into the strip. Film packs among them are installed instead.
+  /// brings its folder into the strip. Film packs among them are installed instead, and another
+  /// app's request opens the photographs it names (round_trip.dart).
+
   /// Forgets every open photograph except [keep]: the imported copy, what was kept of its edit,
   /// and its library entry. A tool for the picture in front of you, not a library.
   Future<void> forgetOthers({Set<PhotoDocument> keep = const {}}) async {
@@ -380,7 +391,11 @@ class EditorModel extends ChangeNotifier implements RenderHost {
   Future<void> openPaths(List<String> paths) async {
     final packs = paths.where(isFilmPack).toList();
     if (packs.isNotEmpty) await filmPacks.importPaths(packs);
-    final photos = paths.where((path) => !isFilmPack(path)).toList();
+    for (final request in paths.where(isRoundTripRequest)) {
+      await roundTrips.receive(request);
+    }
+    final photos =
+        paths.where((path) => !isFilmPack(path) && !isRoundTripRequest(path)).toList();
     if (photos.isEmpty) return;
     final before = {...documents};
     await strip.open([for (final path in photos) PhotoFile(path.split('/').last, path: path)]);
@@ -482,6 +497,7 @@ class EditorModel extends ChangeNotifier implements RenderHost {
     final doc = documents.removeAt(index);
     if (index < activeIndex || activeIndex >= documents.length) activeIndex--;
     if (activeIndex < 0 && documents.isNotEmpty) activeIndex = 0;
+    roundTrips.closed(doc.path);
     notifyListeners();
     // A photograph an export still develops stays loaded until it is done.
     if (exporter.needs(doc.handle)) {

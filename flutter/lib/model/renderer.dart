@@ -204,7 +204,7 @@ class Renderer {
 
   /// Film rows came into view: their pictures develop once nothing else waits.
   void developShown() {
-    if (_dirty) return;
+    if (off || _dirty) return;
     if (_running) {
       _moreShown = true;
       return;
@@ -222,8 +222,14 @@ class Renderer {
   /// Whether `layer` holds a frame of `doc`, so the viewer may draw it.
   bool shows(String layer, PhotoDocument doc) => _layerOwner[layer] == doc.handle;
 
+  /// Set where no picture is on show: the app hidden behind another app's panel
+  /// (panel_session.dart), which asks for the pictures it shows itself. Nothing develops for
+  /// the screen.
+  bool off = false;
+
   /// Asks for the picture to follow the edit or the view. `interactive` while a control moves.
   void schedule({bool interactive = false}) {
+    if (off) return;
     _interactive = interactive;
     // The wait a person feels is from the first move the picture has not answered yet, not from
     // the last one: a step measured from the newest sample reads 5 ms while the picture is half a

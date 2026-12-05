@@ -80,7 +80,8 @@ public:
     using graph::Backend::store;
     Func store(Func values, graph::Store point, int channels, Expr branch) override {
         if (!values.defined() || stored_.count(values.name())) return values;
-        if (point == graph::Store::MtfSelected || point == graph::Store::Inhibition) return values;
+        if (point == graph::Store::MtfSelected || point == graph::Store::Inhibition
+            || point == graph::Store::FilmGrainDensity) return values;
         Var x("x"), y("y"), c("c");
         cpu_pointwise(values, x, y, c, channels);
         stored_.insert(values.name());
@@ -454,9 +455,11 @@ public:
             output(x, y, c) = printed(x, y, c);
         } else {
             cpu_pointwise(printed, x, y, c);
-            Expr r = Halide::max(printed(x, y, 0), 0.0f);
-            Expr g = Halide::max(printed(x, y, 1), 0.0f);
-            Expr b = Halide::max(printed(x, y, 2), 0.0f);
+            // Keep signed Display P3 print values intact across the output matrix so out-of-P3
+            // print cyans/blues survive into wider host spaces (Rec.2020, ACEScg, ACEScct, DWG).
+            Expr r = printed(x, y, 0);
+            Expr g = printed(x, y, 1);
+            Expr b = printed(x, y, 2);
             output(x, y, c) = Halide::mux(
                 c, {host_output_encode(configuration_, r, g, b, 0, false,
                                        transfer_shape),
@@ -544,9 +547,11 @@ public:
             output(x, y, c) = printed(x, y, c);
         } else {
             cpu_pointwise(printed, x, y, c);
-            Expr r = Halide::max(printed(x, y, 0), 0.0f);
-            Expr g = Halide::max(printed(x, y, 1), 0.0f);
-            Expr b = Halide::max(printed(x, y, 2), 0.0f);
+            // Keep signed Display P3 values intact across the output matrix so wide-gamut
+            // Rec.2020/ACEScg/DWG timelines round-trip without clipping to Display P3.
+            Expr r = printed(x, y, 0);
+            Expr g = printed(x, y, 1);
+            Expr b = printed(x, y, 2);
             output(x, y, c) = Halide::mux(
                 c, {host_output_encode(configuration_, r, g, b, 0, false,
                                        transfer_shape),

@@ -67,6 +67,7 @@
           <a href="#scanned-negatives">Scanned negatives</a>
           <a href="#cli-workflows">Command-line tool (CLI)</a>
           <a href="#video-plugins">DaVinci Resolve &amp; Final Cut</a>
+          <a href="#lightroom-classic">Lightroom Classic</a>
           <a href="#shortcuts">Keyboard shortcuts</a>
         </nav>
       </details>
@@ -107,7 +108,8 @@
 
         <h3>3. Selective adjustments, crop, and batch export</h3>
         <ul>
-          <li><strong>Auto Adjust (<kbd>⌘⇧A</kbd> / <kbd>Ctrl+Shift+A</kbd>):</strong> Solves Exposure, Highlights, and Shadows from regional scene brightness and the active film’s latitude.</li>
+          <li><strong>Auto Adjust (<kbd>⌘⇧A</kbd> / <kbd>Ctrl+Shift+A</kbd>):</strong> Solves camera Exposure, Highlights, and Shadows from regional scene brightness and the active film’s latitude.</li>
+          <li><strong>Print Auto Exposure &amp; Pick Neutral:</strong> In the <strong>Print</strong> stage, click <strong>Auto Exposure</strong> to balance print density without changing camera exposure, or click <strong>Pick Neutral</strong> and sample a gray or white surface in the photograph to neutralize color casts on Digital Reference, Lab Scan, optical enlarger papers, or cinema printer lights.</li>
           <li><strong>Selective (<kbd>⌘5</kbd>) &amp; Crop (<kbd>⌘6</kbd> or <kbd>C</kbd>):</strong> Use toolbar canvas tools above the image to make targeted Color, Light, or Subject (macOS) adjustments, or straighten perspective with independent four-corner cropping.</li>
           <li><strong>Copy, Paste &amp; Export All:</strong> Copy settings from one frame and paste them onto others, then export a single frame (<kbd>⌘S</kbd> / <kbd>Ctrl+S</kbd>) or batch-export every open photo into a folder as JPEG, PNG, WebP, HEIC, 16-bit Display P3 TIFF, or 10-bit Cineon Log DPX.</li>
         </ul>
@@ -144,6 +146,10 @@ swift build -c release --product fotufilm
 # Develop a photograph on Portra 400 printed onto Kodak Endura Premier paper
 .build/release/fotufilm input.dng output.tiff --stock portra400 --paper endura-premier
 
+# Auto-expose the print and neutralize a gray reference at normalized (x, y) coordinates
+.build/release/fotufilm input.dng output.tiff --stock portra400 --paper screen \
+  --auto-print-exposure --balance-print 0.5,0.5
+
 # Develop a motion-picture stock onto Kodak Vision 2383 with custom printer lights
 .build/release/fotufilm frame.exr print.png --stock vision500t --paper vision-2383 \
   --printer-red 28 --printer-green 25 --printer-blue 23
@@ -174,6 +180,17 @@ swift build -c release --product fotufilm
         <ol class="workflow-steps">
           <li>Use a <strong>Wide Gamut HDR</strong> library whenever grading Apple Log or HDR clips so highlight headroom above diffuse white reaches the emulsion intact for halation and shoulder roll-off.</li>
           <li>Apply <strong>Fotufilm</strong> from the Effects browser, and place any basic clip exposure or white-balance trim <em>above</em> Fotufilm in the Video inspector so adjustments happen before film exposure.</li>
+        </ol>
+      </section>
+
+      <section id="lightroom-classic" tabindex="-1">
+        <h2>Lightroom Classic plug-in (macOS)</h2>
+        <p>Install the plug-in from Fotufilm Desktop via <strong>Plugins &rarr; Install Lightroom Classic Plug-in…</strong> (or <code>./lightroom/build.sh --install</code>), then restart Lightroom Classic.</p>
+        <ol class="workflow-steps">
+          <li><strong>Interactive panel inside Lightroom:</strong> Select one or more photos and choose <strong>Library &rarr; Plug-in Extras &rarr; Simulate Film…</strong> (develops camera RAWs from scene light), <strong>Simulate Film with Lightroom Adjustments…</strong> (16-bit ProPhoto RGB TIFF copy), or <strong>Convert Negative…</strong>. Tune Film, Light, and Print controls with a live preview, then click <strong>Apply</strong> to write 16-bit TIFFs beside the originals and stack them in your catalogue.</li>
+          <li><strong>Batch apply a saved look:</strong> Export a preset from Fotufilm Desktop (<strong>Presets &rarr; Export Look…</strong>) as a <code>.fotufilmlook</code> file, then run <strong>Library &rarr; Plug-in Extras &rarr; Apply Saved Look…</strong> across your selected photos.</li>
+          <li><strong>Export post-process action:</strong> In Lightroom’s <strong>Export…</strong> dialog, enable <strong>Fotufilm</strong> under <strong>Post-Process Actions</strong>, choose a <code>.fotufilmlook</code> file and input mode, and export Display P3 JPEG, 16-bit TIFF, or PNG files directly (or save it in an Export Preset).</li>
+          <li><strong>Full editor round trip:</strong> Choose <strong>Edit in Fotufilm Desktop</strong> or <strong>Edit Negative in Fotufilm Desktop</strong> when you need crop, selective edits, lens filters, or tone curves. See <a href="documentation.html#lightroom-classic">Lightroom Classic reference</a>.</li>
         </ol>
       </section>
 
