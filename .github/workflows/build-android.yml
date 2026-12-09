@@ -94,7 +94,11 @@ jobs:
             2>/dev/null | head -1)"
           test -n "$BUNDLE"
           mkdir -p "$HOME/.swiftpm/swift-sdks"
-          ln -sfn "$BUNDLE" "$HOME/.swiftpm/swift-sdks/$(basename "$BUNDLE")"
+          TARGET="$HOME/.swiftpm/swift-sdks/$(basename "$BUNDLE")"
+          if [[ "$BUNDLE" != "$TARGET" ]]; then
+            rm -rf "$TARGET"
+            ln -s "$BUNDLE" "$TARGET"
+          fi
           echo "SWIFT_SDK=$(basename "$BUNDLE" .artifactbundle)" >> "$GITHUB_ENV"
           (cd "$BUNDLE/swift-android" \
             && ANDROID_NDK_HOME="$ANDROID_NDK_HOME" bash scripts/setup-android-sdk.sh)
