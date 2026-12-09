@@ -136,7 +136,10 @@ public final class HostImage {
             let larger = (try? decodeLarger(max(targetWidth, targetHeight)))
                 ?? (rgba: scene, width: sceneWidth, height: sceneHeight)
             if larger.width == targetWidth && larger.height == targetHeight { return larger.rgba }
-            return AreaResample.reduce(larger.rgba, width: larger.width, height: larger.height,
+            return (HostPlatform.current.resampler?.reduce(
+                larger.rgba, width: larger.width, height: larger.height,
+                to: targetWidth, targetHeight))
+                ?? AreaResample.reduce(larger.rgba, width: larger.width, height: larger.height,
                                        to: targetWidth, targetHeight)
         }
         lock.lock()

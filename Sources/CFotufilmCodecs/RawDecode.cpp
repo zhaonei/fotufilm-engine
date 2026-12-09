@@ -251,8 +251,18 @@ static void developRaw(const std::string &path, uint32_t options, uint32_t longE
     // Keep the sensor range while balancing white; restore its scale in float below. Clipping
     // the balanced channels at diffuse white discards exposure latitude before film development.
     params.highlight = options & FFC_DECODE_SCAN ? 1 : 2;
-    params.user_qual = 3; // AHD for Bayer, three-pass interpolation for X-Trans
+    // DHT keeps more directional detail than AHD on a Bayer mosaic. X-Trans has one
+    // Markesteijn implementation in LibRaw, whose three-pass form is the best it offers.
+    params.user_qual = data.idata.filters == 9 ? 3 : 11;
     params.user_flip = -1;
+    // LibRaw's preprocessing defaults already leave these off; state them so a future
+    // default change cannot quietly soften the decode before demosaicing.
+    params.threshold = 0;      // wavelet denoise
+    params.fbdd_noiserd = 0;   // pre-demosaic FBDD
+    params.med_passes = 0;     // median despeckle
+    params.dcb_iterations = 0;
+    params.dcb_enhance_fl = 0;
+    params.green_matching = 0;
     const uint32_t nativeLong = uint32_t(std::max(nativeWidth, nativeHeight));
     // Half size where the Mac's scale factor (`RawDecode.scaleFactor`) is at most one half.
     params.half_size = (options & FFC_DECODE_EXPOSURE) || (longEdge > 0 && 4ull * longEdge <= nativeLong)
