@@ -114,11 +114,7 @@ final class HostNegativeScan {
                                       average: read.measure.average,
                                       midtone: read.measure.midtone, source: source,
                                       flare: read.flare),
-            flare: read.flare, holder: read.holder,
-            chromaDenoise: negative.resolvedChromaDenoise,
-            lumaDenoise: negative.resolvedLumaDenoise,
-            denoiseDetail: negative.resolvedDenoiseDetail,
-            denoiseSize: negative.resolvedDenoiseSize)
+            flare: read.flare, holder: read.holder)
     }
 
     /// What a framing measures for its reading and its roll: the clear film it is read against,
@@ -129,7 +125,6 @@ final class HostNegativeScan {
                  negative: WebNativeEdit.Negative = .init(),
                  preview: () throws -> (rgba: [Float], width: Int, height: Int)) throws
         -> (border: SIMD3<Float>, flare: SIMD3<Float>, holder: Float?,
-            frameLight: SIMD3<Float>?,
             measure: ApproximateNegativeScan.RollBalance.Measure) {
         guard border.count == 3, border.allSatisfy({ $0.isFinite && $0 > 0 }) else {
             throw Self.invalidBorder
@@ -162,10 +157,10 @@ final class HostNegativeScan {
         }
         // The holder's stray light is taken only where the edit leaves it to be measured.
         let flare = negative.strayLight(border: border, frameLight: frame.light,
-                                        holder: negative.measuresFlare ? holder?.stray : nil)
+                                        holder: negative.flare == nil ? holder?.stray : nil)
         let measured = "\(frameKey)|\(flare)|\(negative.readsModel)"
         if let kept = lock.withLock({ measures.first { $0.key == measured } }) {
-            return (border, flare, holder?.limit, frame.light, kept.measure)
+            return (border, flare, holder?.limit, kept.measure)
         }
         var planes = frame.planes
         if flare != .zero {
@@ -184,7 +179,7 @@ final class HostNegativeScan {
             measures.append((measured, measure))
             if measures.count > 8 { measures.removeFirst() }
         }
-        return (border, flare, holder?.limit, frame.light, measure)
+        return (border, flare, holder?.limit, measure)
     }
 
     /// The scan read without a film (`PlainNegativeScan`), evened under the light frame `light`:

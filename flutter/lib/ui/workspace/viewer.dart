@@ -9,7 +9,6 @@ import 'package:flutter/widgets.dart';
 
 import '../../model/editor.dart';
 import '../theme/theme.dart';
-import 'engine_compare_overlay.dart';
 import 'histogram_panel.dart';
 import 'library/library_handoff.dart';
 import 'overlays.dart';
@@ -139,13 +138,6 @@ class _PhotoCanvasState extends State<PhotoCanvas> {
         editor.printTiming.pickingBalance) {
       return;
     }
-    if (editor.engineCompare) {
-      final rect = editor.view.photoRect(editor.photoSize);
-      final dividerX = engineCompareDividerX(editor, rect, editor.view.viewer);
-      if ((event.localPosition.dx - dividerX).abs() <= EngineCompareOverlay.hitWidth * 0.5) {
-        return;
-      }
-    }
     _pressed[event.pointer] = event.localPosition;
     _hold?.cancel();
     if (_pressed.length > 1) {
@@ -264,36 +256,17 @@ class _PhotoCanvasState extends State<PhotoCanvas> {
               : MouseCursor.defer,
           child: ClipRect(
           child: Stack(children: [
-            if (editor.engineCompare && !editor.comparing) ...[
-              Positioned.fill(
-                child: EngineCompareCanvas(
-                  editor: editor,
-                  doc: doc,
-                  photoRect: rect,
-                  viewerSize: editor.view.viewer,
-                ),
+            Positioned.fromRect(
+              rect: rect,
+              child: DecoratedBox(
+                decoration: const BoxDecoration(boxShadow: [
+                  BoxShadow(color: Color(0x18000000), blurRadius: 12, offset: Offset(0, 2)),
+                ]),
+                child: _preview(doc),
               ),
-              Positioned.fill(
-                child: EngineCompareOverlay(
-                  editor: editor,
-                  doc: doc,
-                  photoRect: rect,
-                  viewerSize: editor.view.viewer,
-                ),
-              ),
-            ] else ...[
-              Positioned.fromRect(
-                rect: rect,
-                child: DecoratedBox(
-                  decoration: const BoxDecoration(boxShadow: [
-                    BoxShadow(color: Color(0x18000000), blurRadius: 12, offset: Offset(0, 2)),
-                  ]),
-                  child: _preview(doc),
-                ),
-              ),
-              if (detail != null)
-                Positioned.fromRect(rect: detail.region!.shift(rect.topLeft), child: _layer('detail')),
-            ],
+            ),
+            if (detail != null)
+              Positioned.fromRect(rect: detail.region!.shift(rect.topLeft), child: _layer('detail')),
             ...viewerToolOverlays(editor, rect),
           ]),
         ),

@@ -23,7 +23,6 @@
 #include "openfx/ofxMultiThread.h"
 
 #include "FotufilmBridge.h"
-#include "VogelOfxRenderer.hpp"
 #include "WorkingSpace.h"
 
 /// The GPU render extension (ofxGPURender.h), which the vendored headers predate. A host that
@@ -282,7 +281,6 @@ struct MenuSource {
 MenuSource menuSource(int32_t menu, double requested);
 
 constexpr const char *kStageParam = "stage";
-constexpr const char *kRenderEngineParam = "renderEngine";
 constexpr const char *kStockParam = "stock";
 constexpr const char *kFormatParam = "format";
 constexpr const char *kPaperParam = "paper";
@@ -372,8 +370,6 @@ struct Instance {
     OfxParamHandle parameters[FOTUFILM_BRIDGE_PARAMETER_COUNT] = {};
     OfxParamHandle stage = nullptr;
     OfxParamHandle stageID = nullptr;
-    OfxParamHandle renderEngine = nullptr;
-    std::unique_ptr<fotufilm::VogelOfxSession> vogel = std::make_unique<fotufilm::VogelOfxSession>();
     /// One boolean per selectable spatial stage, parallel to `gTextureMasks`.
     std::vector<OfxParamHandle> textureStages;
     OfxParamHandle stock = nullptr;
@@ -900,21 +896,6 @@ OfxStatus describeInContext(OfxImageEffectHandle effect) {
     OfxParamSetHandle set = nullptr;
     if (gEffect->getParamSet(effect, &set) != kOfxStatOK) return kOfxStatErrBadHandle;
 
-    // Define kRenderEngineParam at the top level of the inspector (above Input) so users can
-    // switch engines immediately without expanding Pipeline, and so projects saved with Vogel on
-    // Apple Silicon fail explicitly on builds without Vogel rather than silently falling back.
-    {
-        OfxPropertySetHandle engineProps = defineChoice(
-            set, kRenderEngineParam, "Render Engine",
-            "Selects the active film rendering engine. When Vogel (Metal, Beta) is chosen, frames render "
-            "strictly on Vogel with no automatic fallback to Halide.",
-            nullptr, {"Halide (Metal)", "Vogel (Metal, Beta)"}, 0);
-        if (engineProps) {
-            gProperty->propSetInt(engineProps, kOfxParamPropAnimates, 0, 0);
-            gProperty->propSetInt(engineProps, kOfxParamPropPersistant, 0, 1);
-        }
-    }
-
     const int32_t count = fotufilm_bridge_host_parameter_count(FOTUFILM_HOST_RESOLVE);
     for (int32_t i = 0; i < count; ++i) {
         const int32_t kind = fotufilm_bridge_host_parameter_kind(FOTUFILM_HOST_RESOLVE, i);
@@ -1230,26 +1211,19 @@ void updateContextControls(Instance *instance, OfxTime time) {
     const bool geometry = couplers && (capabilities & FOTUFILM_CONTROL_COUPLER_GEOMETRY) != 0 &&
         controlValue(instance, FOTUFILM_BRIDGE_COUPLER_SCALE, time) > 0;
     const bool colourFilm = (capabilities & FOTUFILM_CONTROL_COLOUR_FILM) != 0;
-    int engineChoice = 0;
-    if (instance->renderEngine) gParameter->paramGetValueAtTime(instance->renderEngine, time, &engineChoice);
-    if (const char *envEngine = std::getenv("FOTUFILM_OFX_ENGINE"); envEngine && envEngine[0]) {
-        if (std::strcmp(envEngine, "vogel") == 0) engineChoice = 1;
-        else if (std::strcmp(envEngine, "halide") == 0) engineChoice = 0;
-    }
-    const bool vogel = (engineChoice == 1);
     const int grainModel = choiceValue(instance->parameters[FOTUFILM_BRIDGE_GRAIN_MODEL], time);
     const bool clump = grainModel == 0, film = grainModel == 1;
     enable(FOTUFILM_BRIDGE_GRAIN_SCALE, grain);
     enableParameter(instance->seed, grainOn);
     enableParameter(instance->newSeed, grainOn);
     enable(FOTUFILM_BRIDGE_GRAIN_FROZEN, grainOn);
-    enable(FOTUFILM_BRIDGE_GRAIN_MODEL, grainOn && !vogel);
-    enable(FOTUFILM_BRIDGE_FILM_GRAIN_SIZE, grainOn && (vogel || film));
-    enable(FOTUFILM_BRIDGE_FILM_SCAN_SOFTNESS, grainOn && (vogel || film));
+    enable(FOTUFILM_BRIDGE_GRAIN_MODEL, grainOn);
+    enable(FOTUFILM_BRIDGE_FILM_GRAIN_SIZE, grainOn && film);
+    enable(FOTUFILM_BRIDGE_FILM_SCAN_SOFTNESS, grainOn && film);
     for (int slot = FOTUFILM_BRIDGE_FILM_COLOUR_GRAIN; slot <= FOTUFILM_BRIDGE_FILM_BLUE_LAYER; ++slot)
-        enable(slot, grainOn && (vogel || film) && colourFilm);
-    enable(FOTUFILM_BRIDGE_MOTTLE_OVERRIDE, full && grainOn && (vogel || clump));
-    enable(FOTUFILM_BRIDGE_MOTTLE_SHARE, full && grainOn && (vogel || clump) &&
+        enable(slot, grainOn && film && colourFilm);
+    enable(FOTUFILM_BRIDGE_MOTTLE_OVERRIDE, full && grainOn && clump);
+    enable(FOTUFILM_BRIDGE_MOTTLE_SHARE, full && grainOn && clump &&
            choiceValue(instance->parameters[FOTUFILM_BRIDGE_MOTTLE_OVERRIDE], time) == 1);
     enable(FOTUFILM_BRIDGE_HALATION_SCALE, halo);
     enable(FOTUFILM_BRIDGE_ESTIMATED_HALATION, haloOn);
@@ -1357,18 +1331,11 @@ void updateContextControls(Instance *instance, OfxTime time) {
 
     float parameters[FOTUFILM_BRIDGE_PARAMETER_COUNT] = {};
     readParameters(instance, time, parameters);
-    if (instance->renderStatus) {
-        if (vogel) {
-            gParameter->paramSetValue(instance->renderStatus, "Vogel (Metal, Beta)");
-        } else {
-            gParameter->paramSetValue(instance->renderStatus,
-                fotufilm_bridge_effective_realtime(parameters) != 0 ? "Realtime" : "Reference");
-        }
-    }
+    if (instance->renderStatus) gParameter->paramSetValue(instance->renderStatus,
+        fotufilm_bridge_effective_realtime(parameters) != 0 ? "Realtime" : "Reference");
     if (instance->grainStatus) gParameter->paramSetValue(instance->grainStatus,
-        vogel ? "Physical micro-emulsion · Vogel GPU crystals"
-              : (film ? "Film · the stock's crystals on the emulsion"
-                      : (full ? "Clump field · custom mottle available" : "Clump field · mottle requires Full")));
+        film ? "Film · the stock's crystals on the emulsion"
+             : (full ? "Clump field · custom mottle available" : "Clump field · mottle requires Full"));
 }
 
 /// Greys out the controls the chosen span does not read, and says in the status line what the
@@ -1840,7 +1807,6 @@ OfxStatus createInstance(OfxImageEffectHandle effect) {
     }
     gParameter->paramGetHandle(set, kStageParam, &instance->stage, nullptr);
     gParameter->paramGetHandle(set, kStageIDParam, &instance->stageID, nullptr);
-    gParameter->paramGetHandle(set, kRenderEngineParam, &instance->renderEngine, nullptr);
     // Whatever the engine names right now. A node created while the engine was still refused
     // gets an empty list here and no handles, and `textureStagesMissing` compares the two again
     // at every use rather than trusting this moment: the retry on a later node can fill the list
@@ -2793,139 +2759,6 @@ OfxStatus render(OfxImageEffectHandle effect, OfxPropertySetHandle inArgs) {
     }
     const bool premultiplied = isPremultiplied(instance->sourceClip);
 
-    // Selectable Render Engine (strict no-fallback when Vogel is selected).
-    int renderEngineChoice = 0;
-    if (instance->renderEngine) {
-        gParameter->paramGetValueAtTime(instance->renderEngine, time, &renderEngineChoice);
-    }
-    if (const char *envEngine = std::getenv("FOTUFILM_OFX_ENGINE"); envEngine && envEngine[0]) {
-        if (std::strcmp(envEngine, "vogel") == 0) renderEngineChoice = 1;
-        else if (std::strcmp(envEngine, "halide") == 0) renderEngineChoice = 0;
-    }
-    if (renderEngineChoice == 1) {
-        if (!fotufilm::VogelOfxSession::isCompiledIn()) {
-            post(kOfxMessageError, effect,
-                 "Fotufilm Vogel engine is not compiled into this OFX build (no fallback to Halide).");
-            return kOfxStatFailed;
-        }
-        if (stage != FOTUFILM_BRIDGE_STAGE_FULL) {
-            post(kOfxMessageError, effect,
-                 "Fotufilm Vogel engine currently supports only the Full pipeline stage "
-                 "(no fallback to Halide). Switch Render Engine to Halide for split stages.");
-            return kOfxStatFailed;
-        }
-        if (cameraInput >= 0) {
-            post(kOfxMessageError, effect,
-                 "Fotufilm Vogel engine does not yet support camera log inputs directly "
-                 "(no fallback to Halide). Convert via CST or switch Render Engine to Halide.");
-            return kOfxStatFailed;
-        }
-        if (processWidth != width) {
-            post(kOfxMessageError, effect,
-                 "Fotufilm Vogel engine requires square pixels (no fallback to Halide).");
-            return kOfxStatFailed;
-        }
-
-        fotufilm::VogelOfxRequest req{};
-        if (stock >= 0 && stock < static_cast<int>(gStockIDs.size())) req.stockID = gStockIDs[stock];
-        if (format >= 0 && format < static_cast<int>(gFormatIDs.size())) req.formatID = gFormatIDs[format];
-        if (paper >= 0 && paper < static_cast<int>(gPaperIDs.size())) req.paperID = gPaperIDs[paper];
-        req.width = width;
-        req.height = height;
-        req.seed = static_cast<uint32_t>(seed);
-        req.frameIndex = static_cast<uint64_t>(std::llround(time));
-        req.exposureEV = parameters[FOTUFILM_BRIDGE_EXPOSURE_EV];
-        req.temperatureKelvin = parameters[FOTUFILM_BRIDGE_TEMPERATURE];
-        req.tint = parameters[FOTUFILM_BRIDGE_TINT];
-        req.highlights = parameters[FOTUFILM_BRIDGE_HIGHLIGHTS];
-        req.shadows = parameters[FOTUFILM_BRIDGE_SHADOWS];
-        req.saturation = parameters[FOTUFILM_BRIDGE_SATURATION];
-        req.vibrance = parameters[FOTUFILM_BRIDGE_VIBRANCE];
-        req.grainScale = parameters[FOTUFILM_BRIDGE_GRAIN_SCALE];
-        req.halationScale = parameters[FOTUFILM_BRIDGE_HALATION_SCALE];
-        req.couplerScale = parameters[FOTUFILM_BRIDGE_COUPLER_SCALE];
-        req.pushPullStops = parameters[FOTUFILM_BRIDGE_PUSH_PULL];
-        req.bleachBypass = parameters[FOTUFILM_BRIDGE_BLEACH_BYPASS];
-        req.frameCoverage = parameters[FOTUFILM_BRIDGE_FRAME_COVERAGE] + 1.0f;
-        req.screenGrade = parameters[FOTUFILM_BRIDGE_SCREEN_GRADE];
-        req.screenExposureEV = parameters[FOTUFILM_BRIDGE_SCREEN_EXPOSURE];
-        req.digitalReference = static_cast<int>(std::lround(parameters[FOTUFILM_BRIDGE_DIGITAL_REFERENCE]));
-        req.screenCMY[0] = parameters[FOTUFILM_BRIDGE_SCREEN_CYAN];
-        req.screenCMY[1] = parameters[FOTUFILM_BRIDGE_SCREEN_MAGENTA];
-        req.screenCMY[2] = parameters[FOTUFILM_BRIDGE_SCREEN_YELLOW];
-        req.printerLights[0] = parameters[FOTUFILM_BRIDGE_PRINTER_RED];
-        req.printerLights[1] = parameters[FOTUFILM_BRIDGE_PRINTER_GREEN];
-        req.printerLights[2] = parameters[FOTUFILM_BRIDGE_PRINTER_BLUE];
-        req.grainFrozen = parameters[FOTUFILM_BRIDGE_GRAIN_FROZEN] >= 0.5f;
-        req.negativeViewingMode = static_cast<int>(std::lround(parameters[FOTUFILM_BRIDGE_NEGATIVE_VIEWING]));
-        req.sceneIlluminantKelvin = parameters[FOTUFILM_BRIDGE_SCENE_ILLUMINANT];
-        req.printCorrection = parameters[FOTUFILM_BRIDGE_PRINT_CORRECTION];
-        req.expiredYears = parameters[FOTUFILM_BRIDGE_EXPIRED_YEARS];
-        req.shutterSeconds = parameters[FOTUFILM_BRIDGE_SHUTTER_SECONDS];
-        req.printLightValue = parameters[FOTUFILM_BRIDGE_PRINT_LIGHT];
-        req.flareScale = parameters[FOTUFILM_BRIDGE_FLARE_SCALE];
-        req.halationColour = parameters[FOTUFILM_BRIDGE_HALATION_COLOUR];
-        for (int b = 0; b < 7; ++b) {
-            req.halationSpectrumStops[b] = parameters[FOTUFILM_BRIDGE_HALATION_400 + b];
-        }
-        const int lensSlots[3] = {FOTUFILM_BRIDGE_LENS_FILTER_1, FOTUFILM_BRIDGE_LENS_FILTER_2,
-                                  FOTUFILM_BRIDGE_LENS_FILTER_3};
-        for (int i = 0; i < 3; ++i) {
-            const int idx = static_cast<int>(std::lround(parameters[lensSlots[i]]));
-            if (idx > 0 && idx < static_cast<int>(gLensFilterIDs.size())) {
-                req.lensFilterIDs[i] = gLensFilterIDs[idx];
-            }
-        }
-        req.lensMetering = static_cast<int>(std::lround(parameters[FOTUFILM_BRIDGE_LENS_METERING]));
-        req.mottleOverride = static_cast<int>(std::lround(parameters[FOTUFILM_BRIDGE_MOTTLE_OVERRIDE]));
-        req.mottleShare = parameters[FOTUFILM_BRIDGE_MOTTLE_SHARE];
-        req.filmGrainSize = parameters[FOTUFILM_BRIDGE_FILM_GRAIN_SIZE];
-        req.filmColourGrain = parameters[FOTUFILM_BRIDGE_FILM_COLOUR_GRAIN];
-        req.filmLayerScale[0] = parameters[FOTUFILM_BRIDGE_FILM_RED_LAYER];
-        req.filmLayerScale[1] = parameters[FOTUFILM_BRIDGE_FILM_GREEN_LAYER];
-        req.filmLayerScale[2] = parameters[FOTUFILM_BRIDGE_FILM_BLUE_LAYER];
-        req.filmScanSoftness = parameters[FOTUFILM_BRIDGE_FILM_SCAN_SOFTNESS];
-        req.couplerReach = parameters[FOTUFILM_BRIDGE_COUPLER_REACH] + 1.0f;
-        req.couplerSelf = parameters[FOTUFILM_BRIDGE_COUPLER_SELF] + 1.0f;
-        req.couplerRedGreen = parameters[FOTUFILM_BRIDGE_COUPLER_RED_GREEN] + 1.0f;
-        req.couplerGreenBlue = parameters[FOTUFILM_BRIDGE_COUPLER_GREEN_BLUE] + 1.0f;
-        req.fringeAmount = parameters[FOTUFILM_BRIDGE_FRINGE_AMOUNT];
-        req.fringeRadiusUM = parameters[FOTUFILM_BRIDGE_FRINGE_RADIUS];
-        req.enlargerMode = static_cast<int>(std::lround(parameters[FOTUFILM_BRIDGE_ENLARGER]));
-        req.cameraPreflash = parameters[FOTUFILM_BRIDGE_CAMERA_PREFLASH];
-        req.printerPreflash = parameters[FOTUFILM_BRIDGE_PRINTER_PREFLASH];
-        req.labScanDodging = parameters[FOTUFILM_BRIDGE_LAB_SCAN_DODGING];
-        req.labScanLook = parameters[FOTUFILM_BRIDGE_LAB_SCAN_LOOK];
-        req.highlightDetail = parameters[FOTUFILM_BRIDGE_HIGHLIGHT_DETAIL];
-        req.shadowDetail = parameters[FOTUFILM_BRIDGE_SHADOW_DETAIL];
-        req.inputEncoding = encoding;
-        req.outputEncoding = outputEncoding;
-        req.inputTransform = transform;
-        req.outputTransform = outputBasis;
-        req.premultiplied = premultiplied;
-        req.fitGamut = !codeValues && fotufilm::deliveryLeavesGamut(outputEncoding);
-
-        std::string vogelError;
-        bool ok = false;
-        if (hostMetal) {
-            const bool syncWait = std::getenv("FOTUFILM_VOGEL_OFX_SYNC") != nullptr;
-            ok = instance->vogel->renderMetal(
-                gResourcesPath, metalQueue, sourceBuffer, source.rowBytes,
-                outputBuffer, output.rowBytes, syncWait, req, vogelError);
-        } else {
-            ok = instance->vogel->renderCpu(
-                gResourcesPath,
-                static_cast<const float *>(source.data), source.rowBytes,
-                static_cast<float *>(output.data), output.rowBytes,
-                req, vogelError);
-        }
-        if (!ok) {
-            post(kOfxMessageError, effect, "Fotufilm Vogel render failed: %s", vogelError.c_str());
-            return kOfxStatFailed;
-        }
-        return kOfxStatOK;
-    }
-
     // A display-referred space stops at 1.0; scene-referred data does not. Input well above
     // 1.0 under an sRGB or Rec.709 label is therefore a provable misconfiguration — the one
     // colour space mistake the plugin can catch rather than merely document. The 1.05
@@ -3621,7 +3454,6 @@ OfxStatus purgeCaches(OfxImageEffectHandle effect) {
     std::lock_guard<std::mutex> held(instance->renderLock);
     std::vector<float>().swap(instance->frame);
     std::vector<float>().swap(instance->decodeScratch);
-    if (instance->vogel) instance->vogel->purge();
     fotufilm_bridge_release_staging(instance->bridge);
     {
         // A deferred frame holds this only while it is developing, never while it waits on the

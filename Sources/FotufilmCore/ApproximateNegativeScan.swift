@@ -31,82 +31,13 @@ public struct ApproximateNegativeScan: Encodable, Equatable, Sendable {
     /// `balanceSamples` values per record, across `balanceRange` of the record's weighted
     /// density over the clear film, read linearly between them and held past the ends. An
     /// exposure moves a record along the film's curve, so the gain is none at the clear film,
-    /// grows through the toe and is one density on the straight line. It also carries what
-    /// puts the film's greys on its own grey scale (`Balance.grey`). All zero for a reading
+    /// grows through the toe and is one density on the straight line. All zero for a reading
     /// that moves nothing.
     public let balance: [[Float]]
 
-    /// Optional spectral camera+lamp+decoder response metadata for nonlinear 3D spectral unmixing
-    /// (omitted from Encodable representation so serialized scan calibrations remain unchanged).
-    public struct SpectralUnmix: Equatable, Sendable {
-        /// Effective 3×81 signed channel spectral response (`NegativeScanSetup.response()`).
-        public let response: [[Float]]
-        /// Separation strength in `[0, 1]` (0 = diagonal grey-matched, 1 = full spectral unmix).
-        public let separation: Float
-        /// Scalar density scale (product of user strength and any `!setup.keepsFittedScale` factor).
-        public let scale: Float
-        /// Scan-channel net density over clear film of the frame/roll balancing neutral, or nil when unbalanced.
-        public let neutral: SIMD3<Float>?
-        /// Optional second (shadow) neutral scan-channel net density for 2-point crossover slope solving.
-        public let shadowNeutral: SIMD3<Float>?
-        /// Balance strength in `[0, 1]` scaling exposure shift & auto-slope blend (1 = full neutralization).
-        public let balanceStrength: Float
-        /// Manual per-channel density slope trims `[redSlope, blueSlope]` applied on top of auto/roll gains.
-        public let manualSlopes: SIMD2<Float>
-
-        public init(response: [[Float]], separation: Float = 1, scale: Float = 1,
-                    neutral: SIMD3<Float>? = nil, shadowNeutral: SIMD3<Float>? = nil,
-                    balanceStrength: Float = 1, manualSlopes: SIMD2<Float> = .one) {
-            self.response = response
-            self.separation = separation
-            self.scale = scale
-            self.neutral = neutral
-            self.shadowNeutral = shadowNeutral
-            self.balanceStrength = balanceStrength
-            self.manualSlopes = manualSlopes
-        }
-    }
-
-    public let spectralUnmix: SpectralUnmix?
-    /// Density-space opponent-chroma noise reduction (`0...1`, forced `0` for monochrome stocks).
-    public let chromaDenoise: Float
-    /// Density-space edge-preserving luminance grain smoothing (`0...1`).
-    public let lumaDenoise: Float
-    /// Edge & texture protection (`0...1`, default `0.5`).
-    public let denoiseDetail: Float
-    /// Spatial grain/blotch reach (`0...1`, default `0.5`).
-    public let denoiseSize: Float
-
-    /// True when either density-space scan denoiser slider is active.
-    public var needsDenoise: Bool { chromaDenoise > 0.001 || lumaDenoise > 0.001 }
-
-    private enum CodingKeys: String, CodingKey {
-        case border, flare, baseDensity, recordChannels, gains, weights,
-             minimumSample, maximumSample, balance
-    }
-
     public static let gainRange: ClosedRange<Float> = 0.5...2
-    /// How far a manual red or blue slope trim moves a record's density slope relative to green.
-    public static let slopeRange: ClosedRange<Float> = 0.7...1.3
     /// How far a balance can move a record, in log exposure.
     public static let exposureRange: ClosedRange<Float> = -1.5...1.5
-    /// What the sampled border represents: clear unexposed film rebate, or the unobstructed
-    /// backlight behind the carrier (with the stock's modeled base+mask subtracted spectrally).
-    public enum BorderAnchor: String, Codable, CaseIterable, Sendable {
-        case filmBase
-        case backlight
-    }
-    /// How a scanned negative's print exposure is automatically timed from the frame's tones.
-    public enum TimingMode: String, Codable, CaseIterable, Sendable {
-        /// Balanced highlights and midtones (the default).
-        case standard
-        /// Anchor strictly on the densest highlights so skies, snow, and clouds never clip.
-        case highlights
-        /// Preserve dark/night scenes by never lifting print white below diffuse white.
-        case night
-        /// Lock reference print exposure across frames (0 EV auto-timing for panoramas/series).
-        case fixed
-    }
     /// How much of a channel's clear film can be stray light.
     public static let flareLimit: Float = 0.5
     /// The samples of `balance` for each record, and the weighted densities over the clear film
@@ -126,15 +57,9 @@ public struct ApproximateNegativeScan: Encodable, Equatable, Sendable {
     /// sample `holderMargin` past it in any channel is the holder's, which a print gets no
     /// light through and leaves white (`isOpaque`), as the paper under a negative carrier is;
     /// without it the holder's edge reads as film of whatever density its blur gives it.
-    /// `grey` is what the film's greys add to each record's weighted density (`Balance.grey`),
-    /// before the gains and the exposure: none when nil.
     public init(stock: FilmStock, border: SIMD3<Float>, gains: SIMD3<Float> = .one,
                 exposure: SIMD3<Float> = .zero, weights: [SIMD3<Float>]? = nil,
-                flare: SIMD3<Float> = .zero, holder: Float? = nil,
-                spectralUnmix: SpectralUnmix? = nil, grey: [[Float]]? = nil,
-                chromaDenoise: Float = 0, lumaDenoise: Float = 0,
-                denoiseDetail: Float = NegativeScanDenoise.defaultDetail,
-                denoiseSize: Float = NegativeScanDenoise.defaultSize) throws {
+                flare: SIMD3<Float> = .zero, holder: Float? = nil) throws {
         guard !stock.isReversal else { throw ScannedNegativeError.positiveOutputRequired }
         _ = try ScannedNegativeConverter(dark: .zero, light: border, reference: .filmBase)
         guard (0..<3).allSatisfy({ gains[$0].isFinite && Self.gainRange.contains(gains[$0]) }),
@@ -143,10 +68,7 @@ public struct ApproximateNegativeScan: Encodable, Equatable, Sendable {
               (0..<3).allSatisfy({ flare[$0].isFinite && flare[$0] >= 0
                   && flare[$0] <= Self.flareLimit * border[$0] }),
               weights.map({ $0.count == 3 && $0.allSatisfy { row in
-                  (0..<3).allSatisfy { row[$0].isFinite } } }) ?? true,
-              grey.map({ $0.count == 3 && $0.allSatisfy { record in
-                  record.count == Self.balanceSamples && record.allSatisfy(\.isFinite) } })
-                  ?? true else {
+                  (0..<3).allSatisfy { row[$0].isFinite } } }) ?? true else {
             throw ScannedNegativeError.invalidCalibration
         }
         self.border = [border.x, border.y, border.z]
@@ -180,54 +102,22 @@ public struct ApproximateNegativeScan: Encodable, Equatable, Sendable {
         minimumSample = minimum
         maximumSample = maximum
         let recordGains = self.gains
-        // A black-and-white film reads one channel by itself: nothing to straighten.
-        let greys = stock.isMonochrome ? nil : grey
         balance = (0..<3).map { record in
             let moved = stock.isMonochrome ? 0 : exposure[record]
-            guard moved != 0 || greys != nil else {
-                return [Float](repeating: 0, count: Self.balanceSamples)
-            }
+            guard moved != 0 else { return [Float](repeating: 0, count: Self.balanceSamples) }
             let curve = stock.curves[record]
             return (0..<Self.balanceSamples).map { sample in
                 let read = Self.balanceRange.lowerBound
                     + (Self.balanceRange.upperBound - Self.balanceRange.lowerBound)
                     * Float(sample) / Float(Self.balanceSamples - 1)
-                // What the scan reads of the record, put on the film's grey scale, and where
-                // the film's curve puts that density: the clear film, which no exposure made,
-                // stays as it is.
-                let straightened = recordGains[record] * (greys?[record][sample] ?? 0)
-                let density = curve.dMin + recordGains[record] * read + straightened
-                guard moved != 0, density > curve.dMin else { return straightened }
+                // What the scan reads of the record, and where the film's curve puts that
+                // density: the clear film, which no exposure made, stays as it is.
+                let density = curve.dMin + recordGains[record] * read
+                guard density > curve.dMin else { return 0 }
                 let made = curve.logExposure(density: density)
-                return straightened
-                    + curve.density(logExposure: made + moved) - curve.density(logExposure: made)
+                return curve.density(logExposure: made + moved) - curve.density(logExposure: made)
             }
         }
-        self.spectralUnmix = stock.isMonochrome ? nil : spectralUnmix
-        self.chromaDenoise = stock.isMonochrome ? 0
-            : (chromaDenoise.isFinite ? min(max(chromaDenoise, 0), 1) : 0)
-        self.lumaDenoise = lumaDenoise.isFinite ? min(max(lumaDenoise, 0), 1) : 0
-        self.denoiseDetail = denoiseDetail.isFinite ? min(max(denoiseDetail, 0), 1) : NegativeScanDenoise.defaultDetail
-        self.denoiseSize = denoiseSize.isFinite ? min(max(denoiseSize, 0), 1) : NegativeScanDenoise.defaultSize
-    }
-
-    /// `read`, each record's weighted density over the clear film, with what `grey` adds to
-    /// put the film's greys on its own grey scale (`Balance.grey`): read as `balance` is.
-    static func straightened(_ read: SIMD3<Float>, grey: [[Float]]?) -> SIMD3<Float> {
-        guard let grey, grey.count == 3,
-              grey.allSatisfy({ $0.count == balanceSamples }) else { return read }
-        let span = balanceRange.upperBound - balanceRange.lowerBound
-        var result = read
-        for record in 0..<3 {
-            let position = min(max((read[record] - balanceRange.lowerBound) / span
-                                   * Float(balanceSamples - 1), 0), Float(balanceSamples - 1))
-            guard position.isFinite else { continue }
-            let index = min(Int(position), balanceSamples - 2)
-            let between = position - Float(index)
-            result[record] += grey[record][index] * (1 - between)
-                + grey[record][index + 1] * between
-        }
-        return result
     }
 
     /// The density `balance` adds to `record` where the scan reads `read` of it over the clear
@@ -422,13 +312,6 @@ public struct ApproximateNegativeScan: Encodable, Equatable, Sendable {
         /// less than the straight line does, and the straight line by no more than the neutral
         /// is off.
         public var exposure: SIMD3<Float> = .zero
-        /// Optional spectral response metadata for GPU nonlinear 33³ signed-lobe unmixing.
-        public var spectralUnmix: SpectralUnmix? = nil
-        /// What puts the film's greys on its own grey scale: for each record, the density to
-        /// add to its weighted density over the clear film, `balanceSamples` values across
-        /// `balanceRange` of it (`NegativeScanModel.greyScale`). Added before the gains and the
-        /// exposure. Nil adds nothing.
-        public var grey: [[Float]]? = nil
 
         public static let neutral = Balance(gains: .one, highlightStops: nil)
     }
@@ -567,68 +450,6 @@ public struct ApproximateNegativeScan: Encodable, Equatable, Sendable {
     public static func timedHighlight(_ highlight: Float, midtone: Float) -> Float {
         guard highlight > diffuseWhiteStops, midtone.isFinite else { return highlight }
         return min(highlight, max(diffuseWhiteStops, midtone + highlightSpan))
-    }
-
-    /// Times a frame's print white anchor under `mode` from its measured `highlight` and `midtone`
-    /// stops over the film's mid-grey.
-    public static func meteredHighlight(_ highlight: Float, midtone: Float?, mode: TimingMode) -> Float {
-        switch mode {
-        case .standard:
-            return midtone.map { timedHighlight(highlight, midtone: $0) } ?? highlight
-        case .highlights:
-            return highlight
-        case .night:
-            let base = midtone.map { timedHighlight(highlight, midtone: $0) } ?? highlight
-            return max(diffuseWhiteStops, base)
-        case .fixed:
-            return diffuseWhiteStops
-        }
-    }
-
-    /// Threshold above which a sampled bare backlight channel is treated as sensor-clipped.
-    public static let backlightClipThreshold: Float = 0.995
-
-    /// Whether any channel in a sampled bare backlight RGB approaches or exceeds sensor saturation.
-    public static func isClippedBacklight(_ sample: SIMD3<Float>) -> Bool {
-        sample.x >= backlightClipThreshold || sample.y >= backlightClipThreshold
-            || sample.z >= backlightClipThreshold
-    }
-
-    /// Converts a sample of the unobstructed `backlight` (linear Rec. 2020 scan RGB) into the
-    /// equivalent clear unexposed film border for `stock` under `setup`, by multiplying the
-    /// net backlight by the stock's broadband clear-film base+mask transmittance (`NegativeScanModel.clear`).
-    public static func clearFilm(fromBacklight backlight: SIMD3<Float>, stock: FilmStock,
-                                 setup: NegativeScanSetup,
-                                 flare: SIMD3<Float> = .zero) -> SIMD3<Float> {
-        let transmittance = NegativeScanModel(stock: stock, setup: setup).clear
-        var border = SIMD3<Float>.zero
-        for c in 0..<3 {
-            let t = transmittance[c].isFinite ? min(max(transmittance[c], 1e-4), 1) : 1
-            let net = max(backlight[c] - flare[c], 1e-6)
-            border[c] = flare[c] + net * t
-        }
-        return border
-    }
-
-    /// Converts an unobstructed `backlight` sample into an equivalent clear C-41 orange-mask
-    /// border for `PlainNegativeScan` (no film chosen).
-    public static func plainClearFilm(fromBacklight backlight: SIMD3<Float>,
-                                      setup: NegativeScanSetup,
-                                      flare: SIMD3<Float> = .zero) -> SIMD3<Float> {
-        let response = setup.response()
-        let mask = PlainNegativeScan.mask
-        var transmittance = SIMD3<Float>.zero
-        for i in 0..<SpectralGrid.count {
-            let t = pow(10, -mask[i])
-            transmittance += t * SIMD3(response[0][i], response[1][i], response[2][i])
-        }
-        var border = SIMD3<Float>.zero
-        for c in 0..<3 {
-            let t = transmittance[c].isFinite ? min(max(transmittance[c], 1e-4), 1) : 1
-            let net = max(backlight[c] - flare[c], 1e-6)
-            border[c] = flare[c] + net * t
-        }
-        return border
     }
 
     /// What a roll's frames share: the colour of its clear film, the average its pictures

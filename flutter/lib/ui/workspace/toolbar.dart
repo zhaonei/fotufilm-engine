@@ -173,15 +173,6 @@ class _ViewGroup extends StatelessWidget {
         selected: editor.panel == Panel.crop && editor.inspectorOpen,
         onPressed: !photo || editor.exporting ? null : () => open(Panel.crop),
       ),
-      if (editor.canCompareEngines) ...[
-        const SizedBox(width: Metrics.toolbarGap),
-        QuietButton(
-          label: 'Halide | Vogel',
-          tooltip: 'Temporary side-by-side Halide vs Vogel swipe compare',
-          selected: editor.engineCompare,
-          onPressed: !photo || editor.exporting ? null : editor.toggleEngineCompare,
-        ),
-      ],
       // A middling window gives the readout's room to the tools.
       if (!_crowded(editor.layout.window)) PixelReadout(doc: doc),
     ]);
@@ -418,14 +409,6 @@ void showMoreOptions(BuildContext anchor, EditorCommands commands) {
         icon: 'crop',
         onSelected: imageOnlyDisabled ? null : () => open(Panel.crop),
       ),
-      if (editor.negatives.canShowNegativeNow)
-        MenuItem(
-          label: 'Show Negative',
-          icon: 'negative',
-          selection: MenuSelection.multiple,
-          checked: editor.negatives.showNegative,
-          onSelected: noPhoto ? null : editor.negatives.toggleShowNegative,
-        ),
       MenuItem(label: 'Inspect pipeline', icon: 'pipeline', onSelected: () => open(Panel.pipeline)),
     ],
     [

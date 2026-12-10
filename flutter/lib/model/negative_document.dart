@@ -23,9 +23,6 @@ import 'catalogue.dart';
 /// was taken with a camera whose colour channels are measured, or under LEDs that light one
 /// channel each, the separation is worked out from what took the scan; for any other camera it
 /// is a guess at its channels, so it starts off, as an earlier reading's did.
-/// Default Color Noise reduction (`0..1`) for newly imported scanned negatives.
-const defaultChromaDenoise = 0.5;
-
 Json newNegative([String scanLight = 'white', int reading = 1, bool separates = false]) => {
       'border': null,
       'lightFrame': null,
@@ -33,7 +30,6 @@ Json newNegative([String scanLight = 'white', int reading = 1, bool separates = 
       'crosstalk': reading >= 2 && (separates || scanLight == 'rgb') ? 1 : 0,
       'scanLight': scanLight,
       if (reading >= 2) 'reading': reading,
-      if (reading >= 2) 'chromaDenoise': defaultChromaDenoise,
     };
 
 /// Whether a scan's descriptor names a camera whose colour channels are measured
@@ -47,65 +43,12 @@ bool measuredCamera(Json? scan) {
 /// with the first reading, which an edit saved with it keeps (`readsModel`).
 bool readsModel(Json? negative) => ((negative?['reading'] as num?) ?? 1) >= 2;
 
-/// What Scan Setup says of a negative: what took the scan, the light behind the film and the
-/// light frame that evens it out.
-const scanSetupKeys = ['camera', 'scanLight', 'lightFrame'];
-
-/// `negative` with `from`'s Scan Setup, or null where it has it already or is read with another
-/// reading than `from`, whose lights differ.
-Json? withScanSetup(Json negative, Json from) {
-  if (readsModel(negative) != readsModel(from)) return null;
-  if (scanSetupKeys.every((k) => negative[k] == from[k])) return null;
-  return {...negative, for (final k in scanSetupKeys) k: from[k]};
-}
-
 /// What a frame is balanced on (`ApproximateNegativeScan.BalanceMode`): as its edit says, else
 /// its roll once one is measured with the average its frames come to, else its own tones
 /// (`WebNativeEdit.Negative.balanceMode`).
 String balanceOf(Json? negative) =>
     negative?['balance'] as String? ??
     ((negative?['roll'] as Map?)?['average'] != null ? 'roll' : 'frame');
-
-/// What `border` represents: `'filmBase'` (clear unexposed film, default) or `'backlight'`.
-String borderAnchorOf(Json? negative) => negative?['borderAnchor'] as String? ?? 'filmBase';
-
-/// Auto-timing metering mode: `'standard'` (default), `'highlights'`, `'night'`, or `'fixed'`.
-String timingOf(Json? negative) => negative?['timing'] as String? ?? 'standard';
-
-/// Balance strength in `0..1` (default `1`).
-double balanceStrengthOf(Json? negative) =>
-    ((negative?['balanceStrength'] as num?)?.toDouble() ?? 1.0).clamp(0.0, 1.0);
-
-/// Manual red density slope multiplier relative to green (`0.7..1.3`, default `1`).
-double redSlopeOf(Json? negative) =>
-    ((negative?['redSlope'] as num?)?.toDouble() ?? 1.0).clamp(0.7, 1.3);
-
-/// Manual blue density slope multiplier relative to green (`0.7..1.3`, default `1`).
-double blueSlopeOf(Json? negative) =>
-    ((negative?['blueSlope'] as num?)?.toDouble() ?? 1.0).clamp(0.7, 1.3);
-
-/// Density-space opponent-chroma noise reduction (`0..1`, default `0`).
-double chromaDenoiseOf(Json? negative) =>
-    ((negative?['chromaDenoise'] as num?)?.toDouble() ?? 0.0).clamp(0.0, 1.0);
-
-/// Density-space edge-preserving luminance grain smoothing (`0..1`, default `0`).
-double lumaDenoiseOf(Json? negative) =>
-    ((negative?['lumaDenoise'] as num?)?.toDouble() ?? 0.0).clamp(0.0, 1.0);
-
-/// Noise detail preservation (`0..1`, default `0.5`). Higher values tighten edge protection.
-double denoiseDetailOf(Json? negative) =>
-    ((negative?['denoiseDetail'] as num?)?.toDouble() ?? 0.5).clamp(0.0, 1.0);
-
-/// Noise spatial scale (`0..1`, default `0.5`). Scales physical octave reach from fine to coarse.
-double denoiseSizeOf(Json? negative) =>
-    ((negative?['denoiseSize'] as num?)?.toDouble() ?? 0.5).clamp(0.0, 1.0);
-
-/// Built-in stock-agnostic generic negative ids.
-const genericColorNegativeId = 'generic-c41';
-const genericBwNegativeId = 'generic-bw';
-
-bool isGenericNegativeId(String? id) =>
-    id == genericColorNegativeId || id == genericBwNegativeId;
 
 /// An edit saved with an earlier reading moved to `reading`: where the scan `separates`
 /// (`newNegative`) the dyes separated all the way unless the edit had set how far, and a frame
@@ -141,63 +84,6 @@ List<String> documentPanelIds(Json? edit, List<String> tabs) => [
 
 /// Whether a film has a negative to read a scan as: slides and papers do not.
 bool readsNegative(Json? stock) => stock?['readsNegative'] == true;
-
-/// What of a negative's reading does not make its frame an edited one: what its roll shares (its
-/// Scan Setup, what the roll measured), the reading it is read with, and where on the scan its
-/// clear film and its picture are.
-const _sharedReading = {...scanSetupKeys, 'roll', 'reading', 'border', 'area'};
-
-/// A negative's edit with its edits taken back: `blank`, a new photograph's on its film, still
-/// read as a negative, as a new reading of its scan starts (`newNegative`, `separates` as
-/// there) with what `_sharedReading` names kept, so the frame stays on its roll's Scan Setup
-/// and measurement. A photograph that is not a negative takes `blank` as it is.
-Json resetPhotoEdit(Json blank, Json edit, {bool separates = false}) {
-  final negative = edit['negative'] as Json?;
-  if (negative == null) return blank;
-  final start = newNegative(negative['scanLight'] as String? ?? 'white',
-      (negative['reading'] as num?)?.toInt() ?? 1, separates);
-  return {
-    ...blank,
-    'negative': {
-      ...start,
-      for (final key in _sharedReading)
-        if (negative.containsKey(key)) key: negative[key],
-    },
-  };
-}
-
-/// Whether `edit` says more than `fresh`, a new photograph's edit on the same film: any
-/// difference but in how a negative is read, and there any but what its roll shares
-/// (`_sharedReading`). `separates` is whether a new reading of its scan starts with the dyes
-/// separated (`newNegative`).
-bool editedEdit(Json edit, Json fresh, {bool separates = false}) {
-  for (final key in {...edit.keys, ...fresh.keys}) {
-    if (key != 'negative' && !_sameValue(edit[key], fresh[key])) return true;
-  }
-  final negative = edit['negative'] as Json?;
-  if (negative == null) return false;
-  final start = newNegative(negative['scanLight'] as String? ?? 'white',
-      (negative['reading'] as num?)?.toInt() ?? 1, separates);
-  for (final key in {...negative.keys, ...start.keys}) {
-    if (!_sharedReading.contains(key) && !_sameValue(negative[key], start[key])) return true;
-  }
-  return false;
-}
-
-// Equal as the engine reads them: 1 is 1.0, and a key left out is one set to nothing.
-bool _sameValue(Object? a, Object? b) {
-  if (a is Map && b is Map) {
-    return {...a.keys, ...b.keys}.every((key) => _sameValue(a[key], b[key]));
-  }
-  if (a is List && b is List) {
-    if (a.length != b.length) return false;
-    for (var i = 0; i < a.length; i++) {
-      if (!_sameValue(a[i], b[i])) return false;
-    }
-    return true;
-  }
-  return a == b;
-}
 
 /// The film a new negative opens on: the first film its base looks like, else the film already
 /// chosen, else the first film that reads negatives.

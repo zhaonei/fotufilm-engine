@@ -20,15 +20,6 @@ while [[ $# -gt 0 ]]; do
 done
 
 [[ -f assets/generated/controls.json ]] || tool/prepare.sh
-vogel_build="${FOTUFILM_VOGEL_BUILD_DIR:-../film-engine/build}"
-vogel_wasm="${FOTUFILM_VOGEL_WASM_DIR:-../film-engine/build-wasm}"
-if [[ -d "$vogel_build/shaders/wgsl" && -f "$vogel_wasm/vogel.wasm" ]]; then
-  vogel_out="${assets:-../web/public}/vogel"
-  PYTHONDONTWRITEBYTECODE=1 python3 ../tools/sync-web-vogel.py \
-    --build-dir "$vogel_build" \
-    --wasm-dir "$vogel_wasm" \
-    --out-dir "$vogel_out"
-fi
 "$flutter_tool" build web --wasm --release --base-href "$base"
 (cd ../web && FOTUFILM_BASE="$base" FOTUFILM_ASSETS="$assets" \
   npx vite build --config vite.flutter.config.js --logLevel warn)

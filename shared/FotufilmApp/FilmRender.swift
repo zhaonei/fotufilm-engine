@@ -23,7 +23,6 @@ import FotufilmEditModel
 protocol FilmRenderDetailContext: Sendable {}
 
 protocol FilmRenderBackend: AnyObject, Sendable {
-    var supportsScanPrint: Bool { get }
     func sceneStorage(byteCount: Int) -> MappedBuffer.StoragePreference
     func spatialSupport(for invocation: FilmEngineInvocation) throws -> Int
     func detailMeasurements(of scene: FilmRender.Scene, state: EditState,
@@ -33,7 +32,6 @@ protocol FilmRenderBackend: AnyObject, Sendable {
 }
 
 extension FilmRenderBackend {
-    var supportsScanPrint: Bool { false }
     func sceneStorage(byteCount: Int) -> MappedBuffer.StoragePreference { .automatic }
 }
 
@@ -389,8 +387,7 @@ enum FilmRender {
         report: Reporter? = nil, shouldContinue: (() -> Bool)? = nil
     ) -> RegionOutput? {
         guard let viewport = scene.viewport, shouldContinue?() != false else { return nil }
-        if let backend = backendRegistry.current(),
-           !printsScan(scene, state: state) || backend.supportsScanPrint {
+        if !printsScan(scene, state: state), let backend = backendRegistry.current() {
             do {
                 let output = try backend.developRegion(DevelopmentRequest(scene: scene, state: state,
                     detailMeasurements: measurements, collectHistogram: false, hdr: hdr,
@@ -620,12 +617,11 @@ enum FilmRender {
         guard let buffer = MappedBuffer(byteCount: sceneBytes, storage: sceneStorage) else {
             return nil
         }
-        let deferPlainDenoise = plainScan?.needsDenoise == true
         /// One band of scene, finished: rendered into scratch, colour-corrected there, and
         /// written to the buffer through its file — see `MappedBuffer.write` for why not
         /// through the mapping — in that order, exactly as the whole-frame version did it.
         func rasterizeBand(_ band: UnsafeMutableRawPointer, byteOffset: Int, byteCount: Int) {
-            if let plainScan, !deferPlainDenoise {
+            if let plainScan {
                 let samples = UnsafeMutableBufferPointer(
                     start: band.assumingMemoryBound(to: Float.self),
                     count: byteCount / MemoryLayout<Float>.size)
@@ -637,7 +633,7 @@ enum FilmRender {
                     print("FilmRender plain negative failed: \(error.localizedDescription)")
                 }
             }
-            if let profileDelta, !deferPlainDenoise {
+            if let profileDelta {
                 let base = band.assumingMemoryBound(to: Float.self)
                 CameraProfileCorrection.apply(
                     profileDelta.matrix,
@@ -650,7 +646,7 @@ enum FilmRender {
 
         let pixels = buffer
         var watermark: RowWatermark?
-        if streaming && !deferPlainDenoise {
+        if streaming {
             let ready = RowWatermark()
             watermark = ready
             report?(.began(
@@ -681,27 +677,6 @@ enum FilmRender {
                     sink: { band, byteOffset, byteCount in
                         rasterizeBand(band, byteOffset: byteOffset, byteCount: byteCount)
                     })
-            }
-            if deferPlainDenoise, let plainScan {
-                // Seam-free banded-with-halo density denoise followed by Plain positive conversion.
-                let samples = pixels.bound(to: Float.self)
-                NegativeScanDenoise.filterLinearScanRGBA(
-                    samples, width: width, height: height,
-                    border: plainScan.border, flare: plainScan.flare,
-                    chroma: plainScan.chromaDenoise, luma: plainScan.lumaDenoise,
-                    detail: plainScan.denoiseDetail, size: plainScan.denoiseSize)
-                var denoisedPlain = plainScan
-                denoisedPlain.chromaDenoise = 0
-                denoisedPlain.lumaDenoise = 0
-                do {
-                    try NegativeScanPreparation.prepare(
-                        samples, width: width, height: height, light: nil, plain: denoisedPlain)
-                } catch {
-                    print("FilmRender plain negative failed: \(error.localizedDescription)")
-                }
-                if let profileDelta {
-                    CameraProfileCorrection.apply(profileDelta.matrix, toRGBA: samples)
-                }
             }
         }
         let sourceExtent = decoded.extent
@@ -893,7 +868,6 @@ enum FilmRender {
         exact: Bool = false,
         stock stockOverride: FilmStock? = nil,
         negative: NegativeViewing? = nil,
-        bypassBackend: Bool = false,
         report: Reporter? = nil,
         shouldContinue: (() -> Bool)? = nil
     ) -> DevelopmentOutput? {
@@ -903,14 +877,12 @@ enum FilmRender {
                 hdr: hdr, dynamicRange: dynamicRange, exact: exact, stock: stockOverride,
                 negative: negative, report: report, shouldContinue: shouldContinue)
         }
-        // Only backends that explicitly opt into `supportsScanPrint` receive scanned-negative
-        // prints; others fall through to the built-in Halide scan-print kernels.
-        if !bypassBackend, let backend = backendRegistry.current(),
-           !printsScan(scene, state: state) || backend.supportsScanPrint {
+        // The installed backend's graph has no scan reading; only the engine's own kernels print a
+        // scanned negative.
+        if !printsScan(scene, state: state), let backend = backendRegistry.current() {
             guard shouldContinue?() != false else { return nil }
             let request = DevelopmentRequest(scene: scene, state: state,
-                detailMeasurements: printsScan(scene, state: state) ? nil : detailMeasurements,
-                collectHistogram: collectHistogram,
+                detailMeasurements: detailMeasurements, collectHistogram: collectHistogram,
                 hdr: hdr, dynamicRange: dynamicRange, exact: exact, stock: stockOverride,
                 negative: negative, report: report, shouldContinue: shouldContinue)
             do {

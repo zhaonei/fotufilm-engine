@@ -32,8 +32,6 @@ struct HostPlatform {
     var frames: HostFrameCompositor?
     /// Develops on a GPU; the portable Halide CPU developer is used without one.
     var developer: HostDeveloper?
-    /// Vogel GPU developer, selectable at runtime in Settings with no silent fallback.
-    var vogelDeveloper: HostDeveloper?
     /// Opens movies (`HostVideo.swift`); without it the editor declines them.
     var videoSource: HostVideoSourceFactory?
     /// Writes movies.
@@ -71,12 +69,6 @@ struct HostPlatform {
         // Typed beforehand: inside the heterogeneous literal, the optional chain and `??` are
         // past what Swift 6.2's type checker solves on Linux.
         let imageExportTypes: [String] = encoder.map { $0.types.sorted() + [CineonDPX.mimeType] } ?? []
-        var renderEngines: [[String: String]] = [
-            ["id": HostRenderEngine.halide.rawValue, "label": developer != nil ? "Halide (Metal)" : "Halide (CPU)"],
-        ]
-        if vogelDeveloper != nil {
-            renderEngines.append(["id": HostRenderEngine.vogel.rawValue, "label": "Vogel (Metal, Beta)"])
-        }
         return [
             "importPath": decoder != nil,
             "thumbnails": thumbnails != nil,
@@ -107,8 +99,7 @@ struct HostPlatform {
             // editor's plug-ins dialog; their state is asked for with `plugins`.
             "plugins": plugins?.catalogue.map { ["id": $0.id, "name": $0.name] } ?? [],
             "filmPacks": filmPacks != nil,
-            "renderEngines": renderEngines,
-        ].merging(developer == nil && vogelDeveloper == nil ? [:] : [
+        ].merging(developer == nil ? [:] : [
             // A GPU developer answers a full preview within a frame or two: the editor may keep
             // full-size previews while an edit moves and refine sooner.
             "previewBudget": ["settleMs": 80, "initialInteractiveEdge": 1200,

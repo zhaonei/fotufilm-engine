@@ -1,5 +1,5 @@
 // The bar over the grid: what is shown and how many, then the search, the order, the least rating,
-// Edited only, the tile size, Export and Open.
+// Edited only, the tile size and Open.
 import 'package:flutter/widgets.dart';
 
 import '../../../model/library_model.dart';
@@ -23,7 +23,6 @@ class LibraryBar extends StatefulWidget {
     required this.tileSize,
     required this.onTileSize,
     required this.onOpen,
-    this.onExport,
   });
 
   final String title;
@@ -33,9 +32,6 @@ class LibraryBar extends StatefulWidget {
   final double tileSize;
   final ValueChanged<double> onTileSize;
   final VoidCallback onOpen;
-
-  /// Exports the chosen photos; null where there is nothing of them to export.
-  final VoidCallback? onExport;
 
   @override
   State<LibraryBar> createState() => _LibraryBarState();
@@ -136,11 +132,6 @@ class _LibraryBarState extends State<LibraryBar> {
               onChanged: (size) => widget.onTileSize((size / 4).round() * 4.0),
             ),
           ),
-        ),
-        const SizedBox(width: 8),
-        HoverTip(
-          message: 'Export the chosen photos as they print, without opening them',
-          child: PillButton('Export…', onPressed: widget.onExport),
         ),
         const SizedBox(width: 8),
         PillButton(

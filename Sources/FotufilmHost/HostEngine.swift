@@ -189,13 +189,6 @@ public final class HostImage {
     }
 }
 
-/// Selectable rendering engine exposed in app Settings.
-/// Switching to `.vogel` runs strictly on the Vogel GPU engine with zero silent fallback.
-public enum HostRenderEngine: String, CaseIterable, Sendable {
-    case halide = "halide"
-    case vogel = "vogel"
-}
-
 /// What the C interface's engine handle holds: the loaded films and one develop at a time.
 public final class HostEngine {
     public enum PixelFormat: Int32 {
@@ -227,143 +220,19 @@ public final class HostEngine {
     /// The kernel schedules warm-up has compiled, so films added later compile only new ones.
     private var warmedSchedules = Set<Int32>()
 
-    /// The platform's Halide developer (GPU or portable CPU).
-    private let halideDeveloper: HostDeveloper
-    /// Optional Vogel GPU developer.
-    private let vogelDeveloper: HostDeveloper?
-    private var selectedRenderEngine: HostRenderEngine = .halide
-
-    /// Returns the developer for an explicit per-request engine override (or the active engine when nil)
-    /// without mutating global engine state (W9).
-    func developer(for engineOverride: HostRenderEngine?) throws -> HostDeveloper {
-        let target: HostRenderEngine
-        if let engineOverride {
-            target = engineOverride
-        } else {
-            stateLock.lock()
-            target = selectedRenderEngine
-            stateLock.unlock()
-        }
-        switch target {
-        case .halide:
-            return halideDeveloper
-        case .vogel:
-            guard let vogel = vogelDeveloper else {
-                throw Failure(description: "Vogel GPU engine is not linked into this build (no fallback to Halide).")
-            }
-            #if canImport(Metal) && FOTUFILM_VOGEL_ENABLED
-            if let metalVogel = vogel as? VogelMetalDeveloper {
-                try metalVogel.ensureReady()
-            }
-            #endif
-            return vogel
-        }
-    }
-
-    func backendName(for engineOverride: HostRenderEngine?) -> String {
-        if let engineOverride {
-            switch engineOverride {
-            case .halide: return halideDeveloper.name
-            case .vogel:  return vogelDeveloper?.name ?? "Vogel/Metal"
-            }
-        }
-        return backendName
-    }
-
-    /// The currently active developer. Never falls back silently between engines.
-    var developer: HostDeveloper {
-        stateLock.lock()
-        let active = selectedRenderEngine
-        stateLock.unlock()
-        switch active {
-        case .halide:
-            return halideDeveloper
-        case .vogel:
-            guard let vogel = vogelDeveloper else {
-                preconditionFailure("Vogel render engine selected without a linked Vogel developer.")
-            }
-            return vogel
-        }
-    }
-
-    public var renderEngine: HostRenderEngine {
-        stateLock.lock()
-        defer { stateLock.unlock() }
-        return selectedRenderEngine
-    }
-
-    #if FOTUFILM_VOGEL_ENABLED
-    func solveVogelNegativeBalance(stock: FilmStock,
-                                   calibration: ApproximateNegativeScan,
-                                   engineOverride: HostRenderEngine? = nil)
-        -> VogelMetalDeveloper.VogelNegativeSolution?
-    {
-        let target = engineOverride ?? renderEngine
-        guard target == .vogel,
-              let vogel = vogelDeveloper as? VogelMetalDeveloper else { return nil }
-        try? vogel.ensureReady()
-        return vogel.solveNegativeBalance(stock: stock, calibration: calibration)
-    }
-    #endif
-
-    /// Switches the active rendering engine at runtime. Selecting `"vogel"` verifies the Vogel GPU
-    /// engine is ready and throws an explicit `Failure` on any error — never silently falling back.
-    @discardableResult
-    public func setRenderEngine(_ id: String) throws -> [String: Any] {
-        guard let target = HostRenderEngine(rawValue: id) else {
-            throw Failure(description: "Unknown render engine '\(id)'. Expected 'halide' or 'vogel'.")
-        }
-        takeRenderLock()
-        defer { renderLock.unlock() }
-        if target == .vogel {
-            guard let vogel = vogelDeveloper else {
-                throw Failure(description: "Vogel GPU engine is not linked into this build (no fallback to Halide).")
-            }
-            #if canImport(Metal) && FOTUFILM_VOGEL_ENABLED
-            if let metalVogel = vogel as? VogelMetalDeveloper {
-                try metalVogel.ensureReady()
-            }
-            #endif
-        }
-        stateLock.lock()
-        selectedRenderEngine = target
-        stateLock.unlock()
-        return [
-            "renderEngine": target.rawValue,
-            "backend": backend,
-            "backendName": backendName,
-        ]
-    }
+    /// The platform's GPU developer, or the portable Halide CPU one.
+    let developer: HostDeveloper
 
     /// Where this person's film packs are installed; tests use their own. `reloadFilms` reads it.
     var filmPacks: HostFilmPackLibrary? = HostPlatform.current.filmPacks
 
     public init() throws {
         if let gpu = HostPlatform.current.developer {
-            halideDeveloper = gpu
+            developer = gpu
         } else if FotufilmEngine.isHalideBackendAvailable {
-            halideDeveloper = HalideCPUDeveloper()
+            developer = HalideCPUDeveloper()
         } else {
             throw Failure(description: "The Halide engine is not linked into this build.")
-        }
-        vogelDeveloper = HostPlatform.current.vogelDeveloper
-        if let envEngine = ProcessInfo.processInfo.environment["FOTUFILM_RENDER_ENGINE"]?.lowercased(),
-           !envEngine.isEmpty {
-            if envEngine == HostRenderEngine.vogel.rawValue {
-                guard let vogel = vogelDeveloper else {
-                    throw Failure(description: "FOTUFILM_RENDER_ENGINE=vogel requested, but Vogel GPU is not linked into this build.")
-                }
-                #if canImport(Metal) && FOTUFILM_VOGEL_ENABLED
-                if let metalVogel = vogel as? VogelMetalDeveloper {
-                    try metalVogel.ensureReady()
-                }
-                #endif
-                selectedRenderEngine = .vogel
-            } else if envEngine == HostRenderEngine.halide.rawValue {
-                selectedRenderEngine = .halide
-            } else {
-                throw Failure(description: "Invalid FOTUFILM_RENDER_ENGINE '\(envEngine)'. Expected 'halide' or 'vogel'.")
-            }
         }
         HostFilmPacks.publish(filmPacks)
         loadedStocks = FilmStock.presets
@@ -444,12 +313,7 @@ public final class HostEngine {
             if let format = definitions[id]?.nativeFormatID { row["nativeFormat"] = format }
             return row
         }
-        let body: [String: Any] = [
-            "apiVersion": 1,
-            "backend": backend,
-            "renderEngine": renderEngine.rawValue,
-            "stocks": stocks,
-        ]
+        let body: [String: Any] = ["apiVersion": 1, "backend": backend, "stocks": stocks]
         let data = (try? JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])) ?? Data()
         return String(decoding: data, as: UTF8.self)
     }
@@ -535,11 +399,10 @@ public final class HostEngine {
     public func develop(_ scene: [Float], width: Int, height: Int, contentHeadroom: Float,
                         edit: WebNativeEdit, frameIndex: UInt64 = 0, realtime: Bool = false,
                         exactMath: Bool = false, unexposedEdge: UnexposedEdge.Develop? = nil,
-                        engineOverride: HostRenderEngine? = nil,
                         into target: Target) throws {
         if let reading = edit.negativeReading {
             return try printNegative(scene, width: width, height: height, reading: reading,
-                                     edit: edit, engineOverride: engineOverride, into: target)
+                                     edit: edit, into: target)
         }
         let film: FilmStock?
         if let stockID = edit.edit.stock {
@@ -554,7 +417,7 @@ public final class HostEngine {
         if film != nil { options.unexposedEdge = unexposedEdge }
         try develop(scene, width: width, height: height, film: film, options: options,
                     frameIndex: frameIndex, realtime: realtime, exactMath: exactMath,
-                    engineOverride: engineOverride, into: target)
+                    into: target)
     }
 
     /// A video frame's decoded 8-bit Display P3 codes developed in one pass, as the Mac app plays
@@ -562,8 +425,7 @@ public final class HostEngine {
     /// road, and the frame then develops as light.
     func developDisplay8(_ codes: HostVideoCodes, width: Int, height: Int, contentHeadroom: Float,
                          edit: WebNativeEdit, frameIndex: UInt64,
-                         keepsCodes: Bool,
-                         engineOverride: HostRenderEngine? = nil) throws -> (developed: [UInt8], original: [UInt8]?)? {
+                         keepsCodes: Bool) throws -> (developed: [UInt8], original: [UInt8]?)? {
         guard let film = stock(edit.edit.stock) else { return nil }
         let options = try options(edit, stock: film, contentHeadroom: contentHeadroom)
         guard options.transportConstruction(for: film) == nil,
@@ -574,10 +436,9 @@ public final class HostEngine {
         guard shouldContinue() else {
             throw Failure(description: "Cancelled.", cancelled: true)
         }
-        let dev = try developer(for: engineOverride)
-        return dev.developDisplay8(codes, width: width, height: height, stock: film,
-                                   options: options, frameIndex: frameIndex,
-                                   keepsCodes: keepsCodes)
+        return developer.developDisplay8(codes, width: width, height: height, stock: film,
+                                         options: options, frameIndex: frameIndex,
+                                         keepsCodes: keepsCodes)
     }
 
     /// The options an edit develops with on `stock`, the scene's recorded range included.
@@ -585,14 +446,12 @@ public final class HostEngine {
                         contentHeadroom: Float) throws -> FotufilmEngine.Options {
         var options = try edit.options(
             for: stock,
-            nativeFormatID: edit.edit.stock.flatMap { FilmStock.negativeDefinition(id: $0)?.nativeFormatID })
+            nativeFormatID: edit.edit.stock.flatMap { FilmStock.presetDefinitions[$0]?.nativeFormatID })
         options.sceneHeadroom = contentHeadroom
         return options
     }
 
-    public func stock(_ id: String?) -> FilmStock? {
-        id.flatMap { stocks[$0] ?? FilmStock.genericNegativeStocks[$0] }
-    }
+    public func stock(_ id: String?) -> FilmStock? { id.flatMap { stocks[$0] } }
 
     /// The develop of a larger piece of film reaching `margins` beyond the photograph `scene`,
     /// on the photograph's own Auto Levels readings (`UnexposedEdge.Develop.metering`). Nil with
@@ -624,7 +483,6 @@ public final class HostEngine {
     public func develop(_ scene: [Float], width: Int, height: Int, film: FilmStock?,
                         options: FotufilmEngine.Options, frameIndex: UInt64 = 0,
                         realtime: Bool = false, exactMath: Bool = false,
-                        engineOverride: HostRenderEngine? = nil,
                         into target: Target) throws {
         let stock = film ?? .noFilm
         let shouldContinue = continuation()
@@ -632,13 +490,12 @@ public final class HostEngine {
         defer { renderLock.unlock() }
         guard shouldContinue() else { throw Failure(description: "Cancelled.", cancelled: true) }
 
-        let dev = try developer(for: engineOverride)
         let knee = film.map { options.sdrShoulderKnee(for: $0) } ?? FilmSDRDelivery.boundedShoulderKnee
         let seed = UInt32(truncatingIfNeeded: options.seed)
         // Cineon Log delivers code values, not light: they are shown as the signal they are, a
         // flat scan, with no shoulder and no transfer, and a float target receives them verbatim.
         let codeValues = film.map { options.paper(for: $0).deliversCodeValues } ?? false
-        try dev.develop(
+        try developer.develop(
             scene, width: width, height: height, stock: stock, noFilm: film == nil,
             options: options, pace: HostDevelopPace(frameIndex: frameIndex, realtime: realtime,
                                                     exactMath: exactMath),
@@ -654,7 +511,6 @@ public final class HostEngine {
     /// densities, then the edit's own print, exactly the stages a develop runs after grain.
     private func printNegative(_ scan: [Float], width: Int, height: Int,
                                reading: NegativeScanPrint.Reading, edit: WebNativeEdit,
-                               engineOverride: HostRenderEngine? = nil,
                                into target: Target) throws {
         guard let stock = stock(edit.edit.stock) else {
             throw Failure(description: "Choose the film this negative was shot on.")
@@ -666,7 +522,6 @@ public final class HostEngine {
         let codeValues = options.paper(for: stock).deliversCodeValues
         try printScan(width: width, height: height, stock: stock, options: options,
                       calibration: reading.calibration,
-                      engineOverride: engineOverride,
                       readScan: { rows, into in
                           scan.withUnsafeBufferPointer {
                               into.baseAddress!.update(from: $0.baseAddress! + rows.lowerBound * width * 4,
@@ -683,17 +538,15 @@ public final class HostEngine {
     /// at a time, stopped by `cancel` (`HostDeveloper.printScan`).
     func printScan(width: Int, height: Int, stock: FilmStock, options: FotufilmEngine.Options,
                    calibration: ApproximateNegativeScan,
-                   engineOverride: HostRenderEngine? = nil,
                    readScan: (Range<Int>, UnsafeMutableBufferPointer<Float>) -> Void,
                    writeRows: (Range<Int>, UnsafeBufferPointer<Float>) -> Void) throws {
         let shouldContinue = continuation()
         takeRenderLock()
         defer { renderLock.unlock() }
         guard shouldContinue() else { throw Failure(description: "Cancelled.", cancelled: true) }
-        let dev = try developer(for: engineOverride)
-        try dev.printScan(width: width, height: height, stock: stock, options: options,
-                          calibration: calibration, shouldContinue: shouldContinue,
-                          readScan: readScan, writeRows: writeRows)
+        try developer.printScan(width: width, height: height, stock: stock, options: options,
+                                calibration: calibration, shouldContinue: shouldContinue,
+                                readScan: readScan, writeRows: writeRows)
     }
 
     private func deliver(_ rows: UnsafeBufferPointer<Float>, rows range: Range<Int>, width: Int,

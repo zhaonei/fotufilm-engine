@@ -117,17 +117,6 @@ class EditorModel extends ChangeNotifier implements RenderHost {
   NativePresenter? presenter;
   Renderer? renderer;
   String? startupError;
-  /// Active render engine ID (`halide` or `vogel`) so detail/preview signatures invalidate on switch.
-  @override
-  String get activeRenderEngine => _activeRenderEngine;
-  String _activeRenderEngine = 'halide';
-
-  /// Active engine backend label reported by the host (e.g. `Halide/Metal`, `Vogel/Metal`, `Vogel/WebGPU`).
-  String? backendName;
-
-  /// Available render engines reported by `capabilities['renderEngines']`.
-  List<Json> get renderEngines =>
-      ((engine?.capabilities['renderEngines'] as List?) ?? const []).cast<Json>();
 
   bool get ready => renderer != null && stocks.isNotEmpty;
 
@@ -224,11 +213,6 @@ class EditorModel extends ChangeNotifier implements RenderHost {
   bool presetsTab = false;
   bool get autoAdjust => auto.active;
   bool comparing = false;
-  // Temporary side-by-side viewfinder comparison (Halide left, Vogel right).
-  @override
-  bool engineCompare = false;
-  double engineCompareSplit = 0.5;
-  bool get canCompareEngines => renderEngines.length > 1;
   bool exporting = false;
   String search = '';
   String? status;
@@ -332,24 +316,6 @@ class EditorModel extends ChangeNotifier implements RenderHost {
     try {
       startup.value = StartupState.connecting;
       final engine = await connectEngine();
-      final offered = ((engine.capabilities['renderEngines'] as List?) ?? const []).cast<Json>();
-      final wantedEngine = settings.get<String>('renderEngine');
-      if (wantedEngine != null && wantedEngine != 'halide') {
-        if (!offered.any((entry) => entry['id'] == wantedEngine)) {
-          // Strict no-fallback (§4.5): surface explicit error instead of silently running Halide.
-          error =
-              "Selected render engine '$wantedEngine' is not available in this build (no fallback to Halide).";
-        } else {
-          try {
-            final switched = await engine.call('setRenderEngine', {'engine': wantedEngine});
-            _activeRenderEngine = switched.json['renderEngine'] as String? ?? wantedEngine;
-            backendName = switched.json['backendName'] as String? ?? backendName;
-          } catch (e) {
-            // Strict no-fallback: keep the user's choice and surface the exact engine failure.
-            error = '$e';
-          }
-        }
-      }
       startup.value = StartupState.loadingFilms;
       await loadStocks(engine);
       final address = engine.address;
@@ -375,11 +341,6 @@ class EditorModel extends ChangeNotifier implements RenderHost {
   /// The engine's films (`prepare`'s catalogue), again after a film pack changes them.
   Future<void> loadStocks([EngineConnection? via]) async {
     final prepared = await (via ?? engine!).call('prepare');
-    backendName = prepared.json['backend'] as String? ?? backendName;
-    final preparedEngine = prepared.json['renderEngine'] as String?;
-    if (preparedEngine != null && preparedEngine.isNotEmpty) {
-      _activeRenderEngine = preparedEngine;
-    }
     final ids = ((prepared.json['stocks'] as List?) ?? const []).cast<String>().toSet();
     stocks = [
       for (final entry in ((prepared.json['catalogue'] as List?) ?? const []).cast<Json>())
@@ -391,31 +352,6 @@ class EditorModel extends ChangeNotifier implements RenderHost {
     filmTypes = FilmType.offered(stocks);
     notifyListeners();
     renderer?.schedule();
-  }
-
-  /// Switches the active rendering engine immediately with strict no-fallback semantics.
-  /// Clears cached preview signatures so the active photograph re-renders on the selected engine.
-  Future<void> setRenderEngine(String id) async {
-    final engine = this.engine;
-    if (engine == null) return;
-    try {
-      final reply = await engine.call('setRenderEngine', {'engine': id});
-      _activeRenderEngine = reply.json['renderEngine'] as String? ?? id;
-      backendName = reply.json['backendName'] as String? ?? reply.json['backend'] as String?;
-      error = null;
-      for (final doc in documents) {
-        doc.preview = null;
-        doc.detail = null;
-        doc.previewSignature = null;
-        doc.previewEdge = 0;
-      }
-      notifyListeners();
-      renderer?.schedule();
-    } catch (e) {
-      error = '$e';
-      _retry = () => setRenderEngine(id);
-      notifyListeners();
-    }
   }
 
   /// Films by name, ignoring a maker's prefix so Aerochrome sits with the A's.
@@ -477,7 +413,6 @@ class EditorModel extends ChangeNotifier implements RenderHost {
         // A photograph opened before starts from the edit it was left with.
         final identity = file.identity ?? json['identity'] as String?;
         final start = keptEdits.startingEdit(identity, stock);
-        final waiting = strip.frames.peek(key);
         final doc = PhotoDocument(
           path: key,
           handle: (json['handle'] as num).toInt(),
@@ -486,19 +421,14 @@ class EditorModel extends ChangeNotifier implements RenderHost {
           identity: identity,
           raw: json['original'] != null,
           headroom: ((json['hdr'] as Map?)?['headroom'] as num?)?.toDouble() ?? 1,
-          // A new scan starts as a negative, as its roll reads; one opened before keeps the edit
-          // it was left with, and one that waited in the strip the edit it showed there.
-          history: History(waiting != null
-              ? copyEdit(waiting.edit)
-              : asNegative
-                  ? negatives.openingEdit(key, start, json['negative'] as Json?, scanLight: scanLight)
-                  : start.edit),
+          // A new scan starts as a negative; one opened before keeps the edit it was left with.
+          history: History(asNegative && !start.saved
+              ? negatives.startingEdit(start.edit, json['negative'] as Json?, scanLight)
+              : start.edit),
         )
           ..negativeScan = json['negative'] as Json?
           ..descriptor = json;
         keptEdits.opened(doc, saved: start.saved);
-        // What its roll changed while it was away is kept with it.
-        if (start.saved && !sameEdit(doc.edit, start.edit)) keptEdits.keep(doc);
         filmSuggestion.opened(doc, saved: start.saved);
         final preview = answer.bytes('preview');
         if (preview != null) doc.importPicture = await decodePng(preview);
@@ -555,13 +485,8 @@ class EditorModel extends ChangeNotifier implements RenderHost {
 
   bool get canUndo => active?.history.past.isNotEmpty ?? false;
   bool get canRedo => active?.history.future.isNotEmpty ?? false;
-  bool get edited => active != null && !sameEdit(edit, resetOf(active!));
-
-  /// What Reset All Edits leaves of `doc`: a new photograph's edit on its film, and a scanned
-  /// negative still read as one, on its roll's Scan Setup and measurement (`resetPhotoEdit`).
-  Json resetOf(PhotoDocument doc) => resetPhotoEdit(
-      blankEdit(doc.edit['stock'] as String?), doc.edit,
-      separates: measuredCamera(doc.negativeScan));
+  bool get edited =>
+      active != null && !sameEdit(edit, blankEdit(edit['stock'] as String?));
 
   /// Told of each change to a photograph's history, so features follow edits (kept edits, Auto
   /// Adjust).
@@ -647,8 +572,6 @@ class EditorModel extends ChangeNotifier implements RenderHost {
   void chooseStock(String? id) {
     if (active == null) return;
     change({'stock': id, 'medium': mediumOnFilm(edit, stockById(id))});
-    // A negative's film is its whole roll's while the Negative panel says so.
-    if (negatives.filmOnWholeRoll) negatives.filmOnRoll();
   }
 
   void undo() => _step(back: true);
@@ -670,7 +593,7 @@ class EditorModel extends ChangeNotifier implements RenderHost {
   }
 
   void resetEdit() {
-    if (active != null) change(resetOf(active!));
+    if (active != null) change(blankEdit(edit['stock'] as String?));
   }
 
   void newGrainPattern() => change({'seed': math.Random().nextInt(0x7fffffff) + 1});
@@ -723,24 +646,6 @@ class EditorModel extends ChangeNotifier implements RenderHost {
   void setComparing(bool value) {
     if (comparing == value || active == null) return;
     _set(() => comparing = value);
-  }
-
-  /// Temporary toggle for side-by-side swipe comparison between Halide and Vogel.
-  void toggleEngineCompare() {
-    if (!canCompareEngines || active == null) return;
-    _set(() {
-      engineCompare = !engineCompare;
-      error = null;
-      if (engineCompare) comparing = false;
-    });
-    renderer?.schedule();
-  }
-
-  /// Moves the vertical swipe split between Halide (left) and Vogel (right), 0..1.
-  void setEngineCompareSplit(double fraction) {
-    final clamped = fraction.clamp(0.0, 1.0);
-    if ((engineCompareSplit - clamped).abs() < 1e-4) return;
-    _set(() => engineCompareSplit = clamped);
   }
 
   void toggleHistogram() {

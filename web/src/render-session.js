@@ -5,7 +5,6 @@ import {
   validateColorSpace,
 } from './canvas-color.js'
 import { createBackgroundDeveloper } from './background-developer.js'
-import { VogelWebGpuDeveloper } from './vogel-webgpu-developer.js'
 import { loadPerspective } from './perspective.js'
 import { cropSource, frameRenderEdit, stripSource } from './print-frame.js'
 import { loadPrintFrame } from './backend/browser-print-frame.js'
@@ -30,7 +29,6 @@ import {
   INVALID_BORDER,
   areaPreview,
   denseEnd,
-  readDenoisedRect,
   channelEnds,
   midtone,
   average,
@@ -47,12 +45,7 @@ import {
   plainReading,
   positiveSource,
 } from './negative-reading.js'
-import {
-  effectiveBacklightBorder,
-  pictureArea,
-  readingRequest,
-  readsModel,
-} from './negative-document.js'
+import { pictureArea, readingRequest, readsModel } from './negative-document.js'
 import { rampCurve, toneRamp } from './tone-curve.js'
 import {
   assetUrl,
@@ -158,44 +151,12 @@ export class RenderSession {
     this.activeWork = null
     this.packs = new Map()
     this.developer = null
-    this.renderEngine = 'halide'
-    this.vogelDeveloper = null
     this.sources = []
     this.scaledImages = []
     this.scenePacks = new WeakMap()
     this.negativeReadings = new WeakMap()
     this.closed = false
     this.lifecycle = new AbortController()
-  }
-  get backend() {
-    if (this.renderEngine === 'vogel') return this.vogelDeveloper?.backend || 'vogel-webgpu'
-    return this.developer?.backend || 'wasm'
-  }
-  get backendName() {
-    if (this.renderEngine === 'vogel') return this.vogelDeveloper?.backendName || 'Vogel/WebGPU'
-    return this.developer?.backend === 'webgpu' ? 'Legacy/WebGPU' : 'Legacy/WASM'
-  }
-  async setRenderEngine(engine) {
-    if (engine !== 'halide' && engine !== 'vogel') {
-      throw new Error(`Unknown render engine '${engine}'. Expected 'halide' or 'vogel'.`)
-    }
-    return this.enqueue(
-      async () => {
-        if (engine === 'vogel') {
-          if (!this.vogelDeveloper) {
-            this.vogelDeveloper = await VogelWebGpuDeveloper.create()
-          }
-        }
-        this.renderEngine = engine
-        return {
-          renderEngine: this.renderEngine,
-          backend: this.backend,
-          backendName: this.backendName,
-        }
-      },
-      false,
-      { label: `switching render engine to ${engine}` },
-    )
   }
   notifyWaiting() {
     if (!this.activeWork) return
@@ -456,30 +417,11 @@ export class RenderSession {
     const estimate = (readsModel(edit.negative) && image.negative?.base) || kept.border
     // The frame's own clear film, and the one it is read against: on a roll, its own in the
     // roll's colour of clear film (WebNativeEdit.Negative.clearFilm).
-    const sampledBorder =
-      Array.isArray(edit.negative.border) && edit.negative.border.length === 3
-    const own = sampledBorder ? edit.negative.border : estimate
+    const own = edit.negative.border ?? estimate
     // A scan merged from an exposure under each LED has three exposures, each its own, and
     // no colour of clear film to share (WebNativeEdit.Negative.sharesClearFilm).
     const shares = readsModel(edit.negative) && edit.negative.scanLight !== 'rgb'
-    const rawBorder = sampledBorder || !shares ? own : rollClearFilm(own, edit.negative.roll)
-    // Convert a sampled bare backlight to effective clear film BEFORE measuring tones/holder so
-    // the browser matches native desktop and iOS identically; never convert an estimated film base.
-    let border = rawBorder
-    let anchorRGB = null
-    if (sampledBorder && readsModel(edit.negative) && edit.negative.borderAnchor === 'backlight') {
-      let stockProfile = null
-      if (edit.stock) {
-        this.catalog ??= loadStockIndex().catch((error) => {
-          this.catalog = null
-          throw error
-        })
-        stockProfile = (await this.catalog).find((item) => item.id === edit.stock)?.profile ?? null
-        if (stale()) return null
-      }
-      border = effectiveBacklightBorder(rawBorder, stockProfile)
-      anchorRGB = rawBorder
-    }
+    const border = edit.negative.border || !shares ? own : rollClearFilm(own, edit.negative.roll)
     // A picture area picked on the scan is read instead of the crop, and read whole
     // (WebNativeEdit.Negative.pictureArea).
     const area = pictureArea(edit.negative)
@@ -527,20 +469,19 @@ export class RenderSession {
       if (kept.framings.length > 8) kept.framings.shift()
     }
     // The holder's stray light is taken only where the edit leaves it to be measured.
-    const measuresFlare = edit.negative.flare == null && edit.negative.flareRGB == null
     const flare = readingFlare(
       edit.negative,
       border,
       framed.light,
-      measuresFlare ? (shown?.stray ?? null) : null,
+      edit.negative.flare == null ? (shown?.stray ?? null) : null,
     )
     const model = readsModel(edit.negative)
-    const reading = JSON.stringify([flare, model])
-    if (!framed.measures.has(reading)) {
+    const measured = JSON.stringify([flare, model])
+    if (!framed.measures.has(measured)) {
       const { preview } = framed
       const pixels = netOfFlare(preview.pixels, flare),
         clear = border.map((v, c) => v - flare[c])
-      framed.measures.set(reading, {
+      framed.measures.set(measured, {
         // The first reading keeps its own densest end, and times its print on that alone.
         dense: (model ? denseEnd : channelEnds)(clear, pixels, preview.width, preview.height),
         midtone: midtone(clear, pixels, preview.width, preview.height),
@@ -550,13 +491,10 @@ export class RenderSession {
     }
     return {
       border,
-      anchorRGB,
-      borderSampled: sampledBorder,
-      frameLight: framed.light,
-      clear: shares && !anchorRGB ? own : null,
+      clear: shares ? own : null,
       flare,
       holder: shown?.limit ?? null,
-      ...framed.measures.get(reading),
+      ...framed.measures.get(measured),
     }
   }
   async capturePack(pack, stock, kelvin, report) {
@@ -589,8 +527,6 @@ export class RenderSession {
     viewport = null,
     // Develops the grey ramp of tone-curve.js as this photograph would develop, for its curve.
     toneCurve = false,
-    // Optional per-request render engine override ('halide' | 'vogel') for side-by-side comparison.
-    renderEngine = null,
     stale = () => false,
     onProgress = () => {},
   }) {
@@ -641,23 +577,7 @@ export class RenderSession {
       }
       if (!this.closed && !stale()) onProgress(text)
     }
-    const effectiveEngine = renderEngine || this.renderEngine
-    if (effectiveEngine !== 'halide' && effectiveEngine !== 'vogel') {
-      throw new Error(`Unknown render engine '${effectiveEngine}'. Expected 'halide' or 'vogel'.`)
-    }
-    const useVogel = effectiveEngine === 'vogel'
-    if (useVogel) {
-      if (stage !== null) {
-        throw new Error(
-          'Vogel WebGPU engine only supports full-pipeline rendering; switch to Legacy in Settings for Pipeline Walk inspection.',
-        )
-      }
-      if (!this.vogelDeveloper) {
-        this.vogelDeveloper = await VogelWebGpuDeveloper.create()
-      }
-    }
     if (
-      !useVogel &&
       edit.stock !== null &&
       !this.packs.has(
         `${stock}:${edit.medium || 'default'}:${dynamic ? 'legacy' : edit.halationModel || 'legacy'}:${edit.digitalReference || 'auto-levels'}`,
@@ -669,7 +589,7 @@ export class RenderSession {
           : 'Loading film profile',
       )
     const entry =
-      useVogel || edit.stock === null
+      edit.stock === null
         ? null
         : await this.pack(
             stock,
@@ -678,15 +598,13 @@ export class RenderSession {
             edit.digitalReference,
           )
     if (this.closed || stale()) return null
-    if (!useVogel && !entry && !this.developerReady) report('Loading light and color engine')
-    const developer = useVogel
-      ? null
-      : await this.renderer(
-          entry?.pack,
-          background && !!entry,
-          report,
-          dynamic,
-        )
+    if (!entry && !this.developerReady) report('Loading light and color engine')
+    const developer = await this.renderer(
+      entry?.pack,
+      background && !!entry,
+      report,
+      dynamic,
+    )
     work.onWait = report
     return this.enqueue(
       async () => {
@@ -765,54 +683,16 @@ export class RenderSession {
                     await loadFilmProfile({ kind: 'negative-plain', negative: asked }, report),
                   ),
                 )
-              : {
-                  ...plainReading(asked.border, asked.denseEnd, asked.crosstalk, asked.scanLight),
-                  chromaDenoise: edit.negative.chromaDenoise ?? 0,
-                  lumaDenoise: edit.negative.lumaDenoise ?? 0,
-                  denoiseDetail: edit.negative.denoiseDetail ?? 0.5,
-                  denoiseSize: edit.negative.denoiseSize ?? 0.5,
-                }
+              : plainReading(asked.border, asked.denseEnd, asked.crosstalk, asked.scanLight)
             : null
-        if (plain?.diagnostics && negativeMeasure) {
-          negativeMeasure.diagnostics = plain.diagnostics
-        }
         if (stale()) return null
         const preparation = plain ? await loadScanPreparation() : null
         if (stale()) return null
-        const needsHalideScanDenoise =
-          !useVogel &&
-          negative &&
-          (((edit.negative?.chromaDenoise ?? 0) > 0.001 && !entry?.stock?.monochrome) ||
-            (edit.negative?.lumaDenoise ?? 0) > 0.001)
-        const halideOpaqueLimit =
-          Number.isFinite(reading?.holder) && reading.holder > 0
-            ? Math.min(3.6, reading.holder + 0.3)
-            : 3.6
-        const denoisedScan = (pixels) =>
-          needsHalideScanDenoise
-            ? {
-                width: pixels.width,
-                height: pixels.height,
-                read(x, y, w, h) {
-                  return readDenoisedRect(pixels, x, y, w, h, {
-                    border: reading.border,
-                    flare: reading.flare || [0, 0, 0],
-                    chroma: edit.negative.chromaDenoise ?? 0,
-                    luma: edit.negative.lumaDenoise ?? 0,
-                    detail: edit.negative.denoiseDetail ?? 0.5,
-                    size: edit.negative.denoiseSize ?? 0.5,
-                    isMonochrome: !!entry?.stock?.monochrome,
-                    opaqueLimit: halideOpaqueLimit,
-                  })
-                },
-              }
-            : pixels
-        const scene = (pixels) =>
-          plain ? positiveSource(pixels, plain, preparation) : denoisedScan(pixels)
+        const scene = (pixels) => (plain ? positiveSource(pixels, plain, preparation) : pixels)
         const source = scene(scan)
         // The light over the whole strip, the photograph's own continued past its edges.
         const film = strip ? stripSource(source, strip) : source
-        const sourceCanvas = plain || frameCrop || needsHalideScanDenoise ? null : prepared.canvas
+        const sourceCanvas = plain || frameCrop ? null : prepared.canvas
         const outputWidth = region?.width || film.width
         const outputHeight = region?.height || film.height
         const selectionSource = strip
@@ -858,13 +738,7 @@ export class RenderSession {
         if (!meter || stale()) return null
         const meterSource = scene(meter.source)
         const selected = edit.stock === null ? null : stage
-        const vogel = useVogel ? this.vogelDeveloper : null
-        if (useVogel && !vogel) {
-          throw new Error('Vogel WebGPU engine is not initialized (no fallback to CPU).')
-        }
-        const pack = useVogel
-          ? null
-          : dynamic
+        const pack = dynamic
           ? parsePack(
               await loadFilmProfile(
                 {
@@ -905,172 +779,32 @@ export class RenderSession {
               sceneKelvin,
               report,
             )
-        if (!useVogel && entry && !pack)
+        if (entry && !pack)
           throw new Error('This pipeline stage is unavailable.')
         if (
-          !useVogel &&
           viewport &&
           !negative &&
           (pack?.screenMeter ||
             (controls.localTone && (controls.highlights || controls.shadows)))
         )
           output.toneGrid = await measuredTone(meterSource, controls)
-        if (!useVogel) developer?.usePack(pack)
-        let vogelNegativePlan = null
-        if (useVogel && negative) {
-          this.catalog ??= loadStockIndex().catch((error) => {
-            this.catalog = null
-            throw error
-          })
-          const stockMeta = (await this.catalog).find((item) => item.id === stock)
-          if (stale()) return null
-          const negReq = {
-            kind: 'negative-vogel',
-            stock,
-            width: film.width,
-            height: film.height,
-            format: edit.format,
-            medium: edit.medium,
-            filters: edit.filters,
-            filterMetering: edit.filterMetering,
-            negative: { ...asked, light: negativeLight(edit.params) },
-            controls: {
-              ...(stockMeta ? profileRequestControls(edit, stockMeta) : {}),
-              digitalReference: edit.digitalReference || 'auto-levels',
-              halationModel: edit.halationModel || 'legacy',
-            },
-          }
-          const planKey = JSON.stringify(negReq)
-          this.vogelNegativePlans ??= new Map()
-          vogelNegativePlan = this.vogelNegativePlans.get(planKey) || null
-          if (!vogelNegativePlan) {
-            const dec = new TextDecoder()
-            let plan = JSON.parse(dec.decode(await loadFilmProfile(negReq, report)))
-            if (stale()) return null
-            if (plan.useNonlinearSpectral && plan.customResponse && plan.neutral) {
-              const unmixed = vogel.unmixPoint(edit.stock, plan.customResponse, plan.neutral)
-              const unmixedShadow = plan.shadowNeutral
-                ? vogel.unmixPoint(edit.stock, plan.customResponse, plan.shadowNeutral)
-                : null
-              if (unmixed) {
-                plan = JSON.parse(
-                  dec.decode(
-                    await loadFilmProfile(
-                      {
-                        ...negReq,
-                        unmixedNeutral: unmixed,
-                        ...(unmixedShadow ? { unmixedShadowNeutral: unmixedShadow } : {}),
-                      },
-                      report,
-                    ),
-                  ),
-                )
-                if (stale()) return null
-              }
-            }
-            if (this.vogelNegativePlans.size >= 16) {
-              this.vogelNegativePlans.delete(this.vogelNegativePlans.keys().next().value)
-            }
-            this.vogelNegativePlans.set(planKey, plan)
-            vogelNegativePlan = plan
-          }
-          if (negativeMeasure && vogelNegativePlan?.diagnostics) {
-            negativeMeasure.diagnostics = vogelNegativePlan.diagnostics
-          }
-        } else if (!useVogel && negative && !background && negativeMeasure && readsModel(edit.negative)) {
-          // Provide live engine diagnostics on Halide Web renders as well (cached by request key).
-          this.catalog ??= loadStockIndex().catch((error) => {
-            this.catalog = null
-            throw error
-          })
-          const stockMeta = (await this.catalog).find((item) => item.id === stock)
-          if (!stale()) {
-            const diagReq = {
-              kind: 'negative-vogel',
-              stock,
-              width: film.width,
-              height: film.height,
-              format: edit.format,
-              medium: edit.medium,
-              filters: edit.filters,
-              filterMetering: edit.filterMetering,
-              negative: { ...asked, light: negativeLight(edit.params) },
-              controls: {
-                ...(stockMeta ? profileRequestControls(edit, stockMeta) : {}),
-                digitalReference: edit.digitalReference || 'auto-levels',
-                halationModel: edit.halationModel || 'legacy',
-              },
-            }
-            const diagKey = JSON.stringify(diagReq)
-            this.vogelNegativePlans ??= new Map()
-            let diagPlan = this.vogelNegativePlans.get(diagKey) || null
-            if (!diagPlan) {
-              diagPlan = JSON.parse(
-                new TextDecoder().decode(await loadFilmProfile(diagReq, report)),
-              )
-              if (!stale()) {
-                if (this.vogelNegativePlans.size >= 16) {
-                  this.vogelNegativePlans.delete(this.vogelNegativePlans.keys().next().value)
-                }
-                this.vogelNegativePlans.set(diagKey, diagPlan)
-              }
-            }
-            if (diagPlan?.diagnostics) {
-              negativeMeasure.diagnostics = diagPlan.diagnostics
-            }
-          }
-        }
-        const vogelExtras = useVogel
-          ? {
-              profile: edit.profile || {},
-              sceneKelvin: sceneKelvin ?? null,
-              filters: edit.filters || [],
-              filterMetering: edit.filterMetering || 'throughTheLens',
-              halationModel: edit.halationModel || 'legacy',
-              unexposedEdge: strip || null,
-              negativeVogel: vogelNegativePlan,
-            }
-          : null
+        developer?.usePack(pack)
         if (toneCurve) {
           // On the photograph's own readings, with grain and regional tone left off, so the
           // ramp shows tone alone.
           const rampControls = { ...controls, grain: 0, localTone: false }
-          const toneGrid = !useVogel && pack?.screenMeter ? await measuredTone(meterSource, rampControls) : null
+          const toneGrid = pack?.screenMeter ? await measuredTone(meterSource, rampControls) : null
           const ramp = toneRamp()
           const rampOutput = { bitDepth: 8, colorSpace, toneGrid }
-          const developed = useVogel
-            ? await vogel.develop({
-                source: ramp,
-                stockId: edit.stock,
-                mediumId: edit.medium,
-                digitalReference: edit.digitalReference || 'auto-levels',
-                formatId: edit.format,
-                controls: { ...rampControls, ...vogelExtras, unexposedEdge: null },
-                output: rampOutput,
-                report: rendering,
-                stale,
-              })
-            : developer
-              ? await developer.develop(ramp, rampControls, rendering, stale, rampOutput)
-              : await developNormal(ramp, rampControls, rendering, stale, rampOutput)
+          const developed = developer
+            ? await developer.develop(ramp, rampControls, rendering, stale, rampOutput)
+            : await developNormal(ramp, rampControls, rendering, stale, rampOutput)
           if (!developed || stale()) return null
           return { toneCurve: rampCurve(developed.pixels) }
         }
-        const developed = useVogel
-          ? await vogel.develop({
-              source: film,
-              stockId: edit.stock,
-              mediumId: edit.medium,
-              digitalReference: edit.digitalReference || 'auto-levels',
-              formatId: edit.format,
-              controls: { ...controls, ...vogelExtras },
-              output,
-              report: rendering,
-              stale,
-            })
-          : developer
-            ? await developer.develop(film, controls, rendering, stale, output)
-            : await developNormal(film, controls, rendering, stale, output)
+        const developed = developer
+          ? await developer.develop(film, controls, rendering, stale, output)
+          : await developNormal(film, controls, rendering, stale, output)
         if (!developed || stale()) return null
         let { pixels, elapsed } = developed
         if (edit.selective?.sample && !cropMode && stage === null && !negative) {
@@ -1082,47 +816,34 @@ export class RenderSession {
             localTone: local.localTone,
             gradeSpace: local.gradeSpace,
           }
-          const localOutput =
-            !useVogel && viewport
-              ? {
-                  ...output,
-                  toneGrid:
-                    pack?.screenMeter ||
-                    (localControls.localTone &&
-                      (localControls.highlights || localControls.shadows))
-                      ? await measuredTone(meterSource, localControls)
-                      : null,
-                }
-              : output
+          const localOutput = viewport
+            ? {
+                ...output,
+                toneGrid:
+                  pack?.screenMeter ||
+                  (localControls.localTone &&
+                    (localControls.highlights || localControls.shadows))
+                    ? await measuredTone(meterSource, localControls)
+                    : null,
+              }
+            : output
           const selected = showMask
             ? null
-            : useVogel
-              ? await vogel.develop({
-                  source: film,
-                  stockId: edit.stock,
-                  mediumId: edit.medium,
-                  digitalReference: edit.digitalReference || 'auto-levels',
-                  formatId: edit.format,
-                  controls: { ...localControls, ...vogelExtras },
-                  output: localOutput,
-                  report: rendering,
+            : developer
+              ? await developer.develop(
+                  film,
+                  localControls,
+                  rendering,
                   stale,
-                })
-              : developer
-                ? await developer.develop(
-                    film,
-                    localControls,
-                    rendering,
-                    stale,
-                    localOutput,
-                  )
-                : await developNormal(
-                    film,
-                    localControls,
-                    rendering,
-                    stale,
-                    localOutput,
-                  )
+                  localOutput,
+                )
+              : await developNormal(
+                  film,
+                  localControls,
+                  rendering,
+                  stale,
+                  localOutput,
+                )
           if (stale()) return null
           pixels = await compositeSelection(
             selectionSource,
@@ -1163,7 +884,7 @@ export class RenderSession {
           delta = { peak, gain }
         }
         if (stale()) return null
-        const backend = useVogel ? vogel.backendName : (developer?.backend || 'reference')
+        const backend = developer?.backend || 'reference'
         if (bitDepth === 16) {
           const output = await renderPrintFrame16(
             pixels,
@@ -1317,11 +1038,9 @@ export class RenderSession {
     this.lifecycle.abort()
     return this.enqueue(() => {
       this.developer?.dispose()
-      this.vogelDeveloper?.dispose()
       this.sources = []
       this.scaledImages = []
       this.developer = null
-      this.vogelDeveloper = null
       this.packs.clear()
     })
   }

@@ -16,8 +16,7 @@ final class NegativeScanBalanceTests: XCTestCase {
     private func reading(_ stock: FilmStock, _ model: NegativeScanModel,
                          _ balance: ApproximateNegativeScan.Balance) throws -> ApproximateNegativeScan {
         try ApproximateNegativeScan(stock: stock, border: model.clear, gains: balance.gains,
-                                    exposure: balance.exposure, weights: balance.weights,
-                                    grey: balance.grey)
+                                    exposure: balance.exposure, weights: balance.weights)
     }
 
     /// A roll that measured its tonal steps on film the model reads as it is: how red and blue

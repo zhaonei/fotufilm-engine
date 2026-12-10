@@ -54,14 +54,13 @@ class KeptEdits {
   /// A photograph's first edit: the one kept under `key`, else a new photograph's (the starting
   /// film and format of the settings on the film shown now). A kept edit that no longer fits (a
   /// film since removed) is reported and the photograph opens fresh.
-  /// `quiet` says nothing of one that no longer fits: a photo waiting in the strip, not opened.
-  ({Json edit, bool saved}) startingEdit(String? key, String? currentFilm, {bool quiet = false}) {
+  ({Json edit, bool saved}) startingEdit(String? key, String? currentFilm) {
     final text = _paused || key == null ? null : _load(key);
     if (text != null) {
       try {
         return (edit: restoreEdit(text, editor.catalogue, editor.stocks), saved: true);
       } on EditProblem catch (e) {
-        if (!quiet) editor.error = 'The saved edit was not restored. ${e.message}';
+        editor.error = 'The saved edit was not restored. ${e.message}';
       }
     }
     return (
@@ -75,19 +74,6 @@ class KeptEdits {
     final text = editText(doc.edit);
     _baselines[doc] = (text: text, saved: saved);
     _last[doc] = text;
-  }
-
-  /// Whether `doc` opened with an edit kept for it.
-  bool openedSaved(PhotoDocument doc) => _baselines[doc]?.saved ?? false;
-
-  /// Keeps `edit` for a photo that is not open (one waiting in the strip), under `key`.
-  void keepEdit(String? key, Json edit) {
-    if (_paused || key == null) return;
-    if (_pending?.key == key) {
-      _timer?.cancel();
-      _pending = null;
-    }
-    _save(key, editText(edit));
   }
 
   void _edited(EditChange change) {

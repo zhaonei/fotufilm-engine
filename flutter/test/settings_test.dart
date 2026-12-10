@@ -43,13 +43,4 @@ void main() {
     expect(settings.get<String>('photoQuality'), 'accurate');
     expect(settings.get<Map>('lastPhotoExport'), isNull);
   });
-
-  test('renderEngine defaults to halide and persists vogel selection', () async {
-    final settings = await _kept({});
-    expect(settings.get<String>('renderEngine'), 'halide');
-    settings.set('renderEngine', 'vogel');
-    await settings.flush();
-    final again = await AppSettings.load();
-    expect(again.get<String>('renderEngine'), 'vogel');
-  });
 }

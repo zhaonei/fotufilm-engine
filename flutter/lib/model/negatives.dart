@@ -1,7 +1,6 @@
 // Scanned negatives in the editor: importing scans and trichromatic exposures, a negative's
 // reading, clear-film sampling, its roll and View › Show Negative. The rules are in
 // negative_document.dart; the host's side is Sources/FotufilmHost/HostService+NegativeScan.swift.
-import 'dart:convert';
 import 'dart:ui' show Offset, Rect;
 
 import 'package:flutter/foundation.dart' show kIsWeb;
@@ -35,7 +34,6 @@ class NegativeScans {
     editor.renderOptionSources.add(_viewOptions);
     editor.renderOptionSources.add(_areaOptions);
     editor.addListener(_settlePanel);
-    editor.editListeners.add(_noteLead);
   }
 
   final EditorModel editor;
@@ -84,155 +82,32 @@ class NegativeScans {
   }
 
   Future<void> openNegatives(List<PhotoFile> scans, {String? scanLight}) async {
-    final known = {for (final d in editor.documents) d.path};
     await editor.openFiles(scans, negative: true, scanLight: scanLight);
-    // A frame new to the editor takes what its roll measured before it came.
-    await _measureOpenedRoll(
-        came: rollFrames.any((d) => !known.contains(d.path) && !editor.keptEdits.openedSaved(d)));
+    await _measureOpenedRoll();
   }
 
   /// Scans opened together are a roll: where the shown frame's roll has frames not yet measured
-  /// with it (`came`: new frames among them), the roll is measured as they open, so each is
-  /// balanced on what the roll's frames share and not on its own picture. A roll with a frame
-  /// saved with an earlier reading is left to Measure Roll, which would change how that frame
-  /// prints.
-  Future<void> _measureOpenedRoll({bool came = false}) async {
+  /// with it, the roll is measured as they open, so each is balanced on what the roll's frames
+  /// share and not on its own picture. A roll with a frame saved with an earlier reading is left
+  /// to Measure Roll, which would change how that frame prints.
+  Future<void> _measureOpenedRoll() async {
     final edits = [for (final doc in rollFrames) doc.edit['negative'] as Json?];
     if (edits.length < 2 || measuring != null) return;
-    if (edits.any((n) => !readsModel(n))) return;
-    if (!came && edits.every((n) => n?['roll'] != null)) return;
+    if (edits.any((n) => !readsModel(n)) || edits.every((n) => n?['roll'] != null)) return;
     await measureRoll(quiet: true);
   }
 
   /// A new negative's edit: a new photograph's (`base`), on the film its base looks like, read
-  /// against an estimated base with the reading its scan opens with. A frame that joins a roll
-  /// starts as the roll reads, from the edit of the frame that leads it (`lead`): on that
-  /// frame's film, with its Scan Setup and what the roll measured.
-  Json startingEdit(Json base, Json? scan, String? scanLight, {Json? lead}) {
-    final from = lead?['negative'] as Json?;
-    final reading = (scan?['reading'] as num?)?.toInt() ?? 1;
-    final shares = from != null && readsModel(from) == (reading >= 2);
-    final stock = from != null
-        ? lead!['stock'] as String?
-        : negativeStartingStock(scan, editor.stocks, base['stock'] as String?);
-    final light = scanLight ?? (shares ? from['scanLight'] as String? : null) ?? 'white';
-    var negative = newNegative(light, reading, measuredCamera(scan));
-    if (shares) {
-      negative = {...(withScanSetup(negative, {...from, 'scanLight': light}) ?? negative), 'roll': from['roll']};
-    }
+  /// against an estimated base with the reading its scan opens with.
+  Json startingEdit(Json base, Json? scan, String? scanLight) {
+    final stock = negativeStartingStock(scan, editor.stocks, base['stock'] as String?);
     return {
       ...base,
       'stock': stock,
       'medium': mediumOnFilm(base, editor.stockById(stock)),
-      'negative': negative,
+      'negative': newNegative(scanLight ?? 'white', (scan?['reading'] as num?)?.toInt() ?? 1,
+          measuredCamera(scan)),
     };
-  }
-
-  /// What the last frame edited on each roll is kept under, in the app's settings: the frame
-  /// that leads the roll while none of it is open, so that the library shows, and a frame
-  /// opens, as the roll was left.
-  static const _leadKey = 'rollLead:';
-
-  void _noteLead(EditChange change) {
-    final doc = change.doc, roll = rollOf(doc.path), identity = doc.identity;
-    if (roll == null || identity == null || doc.edit['negative'] == null) return;
-    if (editor.settings.get<String>('$_leadKey$roll') == identity) return;
-    editor.settings.set('$_leadKey$roll', identity);
-  }
-
-  /// A frame that is not open was read at `path` while nothing led its roll (`led`): it leads
-  /// from here on, kept as it reads, so that the frames read after it, now or another day,
-  /// start as it did and the roll shows on one film.
-  void leadUnopened(String path, String? identity, Json edit) {
-    final roll = rollOf(path);
-    if (roll == null || identity == null || edit['negative'] == null) return;
-    editor.keptEdits.keepEdit(identity, edit);
-    editor.settings.set('$_leadKey$roll', identity);
-  }
-
-  /// Whether a frame leads the roll of the frame at `path`.
-  bool led(String path) => _leadOf(path) != null;
-
-  /// The edit of the frame a frame at `path` joins on its roll: the shown one's, else the first
-  /// open one's, else the one kept for the frame last edited there.
-  Json? _leadOf(String path) {
-    final roll = rollOf(path);
-    if (roll == null) return null;
-    bool onRoll(PhotoDocument d) =>
-        d.path != path && d.edit['negative'] != null && rollOf(d.path) == roll;
-    final shown = editor.active;
-    if (shown != null && onRoll(shown)) return shown.edit;
-    final open = editor.documents.where(onRoll).firstOrNull;
-    if (open != null) return open.edit;
-    final identity = editor.settings.get<String>('$_leadKey$roll');
-    if (identity == null) return null;
-    final kept = editor.keptEdits.startingEdit(identity, null, quiet: true);
-    return kept.saved && kept.edit['negative'] != null ? kept.edit : null;
-  }
-
-  /// The edit a scan at `path` opens with: the one kept for it (`start.saved`), else a new
-  /// negative's on its roll, and then whatever was changed on its whole roll before it came.
-  Json openingEdit(String path, ({Json edit, bool saved}) start, Json? scan, {String? scanLight}) {
-    var edit = start.saved
-        ? start.edit
-        : startingEdit(start.edit, scan, scanLight, lead: _leadOf(path));
-    // An edit kept without a reading (a scan once opened as a photograph, or reset before a
-    // reset kept the reading) would develop the scan as a picture: it is read as a new frame.
-    if (edit['negative'] == null) {
-      final read = startingEdit(edit, scan, scanLight, lead: _leadOf(path));
-      edit = {...edit, 'negative': read['negative']};
-      if (edit['stock'] == null) {
-        edit
-          ..['stock'] = read['stock']
-          ..['medium'] = read['medium'];
-      }
-    }
-    final changes = _rollChanges[rollOf(path)] ?? const [];
-    for (final change in changes.skip(_taken[path] ?? 0)) {
-      if (edit['negative'] != null) edit = change(edit) ?? edit;
-    }
-    _taken[path] = changes.length;
-    return edit;
-  }
-
-  // ── What a whole roll shares ────────────────────────────────────────────────────────────
-
-  /// The changes made on a whole roll since the editor opened, by roll and in order, and how
-  /// many of them each frame has taken, by path: a frame that had not come when one was made
-  /// takes it as it comes (`openingEdit`).
-  final Map<String, List<Json? Function(Json edit)>> _rollChanges = {};
-  final Map<String, int> _taken = {};
-
-  /// Makes `change` on every negative of `roll`: open frames in their histories (the shown one
-  /// only with `shown`, as an undoable step), frames read while they wait, in the strip or the
-  /// library, in the edits they open with, and frames yet to come as they come. `change` answers a frame's whole edit, or
-  /// null for one it leaves as it is.
-  void _changeRoll(String? roll, Json? Function(Json edit) change, {bool shown = false}) {
-    if (roll == null) return;
-    final changes = _rollChanges.putIfAbsent(roll, () => [])..add(change);
-    for (final doc in [...editor.documents]) {
-      if (rollOf(doc.path) != roll || doc.edit['negative'] == null) continue;
-      _taken[doc.path] = changes.length;
-      if (doc == editor.active && !shown) continue;
-      final after = change(doc.edit);
-      if (after == null) continue;
-      if (doc == editor.active) {
-        editor.change(after);
-        continue;
-      }
-      final h = doc.history;
-      h.past.add(h.present);
-      h.future.clear();
-      h.present = after;
-      h.group = null;
-      editor.keptEdits.keep(doc);
-    }
-    for (final frame in editor.strip.frames.onRoll(roll)) {
-      _taken[frame.path] = changes.length;
-      final after = change(frame.edit);
-      if (after != null) editor.strip.frames.setEdit(frame, after);
-    }
-    editor.notify();
   }
 
   /// Import Trichromatic Scan…: each frame's exposures under red, green and blue light, merged
@@ -294,123 +169,7 @@ class NegativeScans {
   void setFlare(double value) {
     final current = negative;
     if (current == null) return;
-    editor.patch({'negative': {...current, 'flare': value, 'flareRGB': null}}, group: 'negative-flare');
-  }
-
-  /// Per-channel stray light share (`channel`: 0=R, 1=G, 2=B) while its slider moves.
-  void setFlareChannel(int channel, double value) {
-    final current = negative;
-    if (current == null || channel < 0 || channel > 2) return;
-    final existing = current['flareRGB'] as List?;
-    final fallback = (current['flare'] as num?)?.toDouble() ?? 0.0;
-    final rgb = existing != null && existing.length == 3
-        ? [for (final v in existing) (v as num).toDouble()]
-        : [fallback, fallback, fallback];
-    rgb[channel] = value.clamp(0.0, 0.02);
-    editor.patch({'negative': {...current, 'flare': null, 'flareRGB': rgb}},
-        group: 'negative-flare-rgb-$channel');
-  }
-
-  /// Balance Strength (`0..1`) while its slider moves. `1.0` (full balance) is stored as null.
-  void setBalanceStrength(double value) {
-    final current = negative;
-    if (current == null) return;
-    final clamped = value.clamp(0.0, 1.0);
-    editor.patch(
-      {'negative': {...current, 'balanceStrength': (clamped - 1.0).abs() < 0.001 ? null : clamped}},
-      group: 'negative-balance-strength',
-    );
-  }
-
-  /// Manual Red density slope multiplier relative to green (`0.7..1.3`). `1.0` stored as null.
-  void setRedSlope(double value) {
-    final current = negative;
-    if (current == null) return;
-    final clamped = value.clamp(0.7, 1.3);
-    editor.patch(
-      {'negative': {...current, 'redSlope': (clamped - 1.0).abs() < 0.001 ? null : clamped}},
-      group: 'negative-red-slope',
-    );
-  }
-
-  /// Manual Blue density slope multiplier relative to green (`0.7..1.3`). `1.0` stored as null.
-  void setBlueSlope(double value) {
-    final current = negative;
-    if (current == null) return;
-    final clamped = value.clamp(0.7, 1.3);
-    editor.patch(
-      {'negative': {...current, 'blueSlope': (clamped - 1.0).abs() < 0.001 ? null : clamped}},
-      group: 'negative-blue-slope',
-    );
-  }
-
-  /// Resets both manual red and blue crossover slope trims to 100%.
-  void resetSlopes() => read({'redSlope': null, 'blueSlope': null});
-
-  /// Last auto-measured RGB flare shares cached before turning Measure Flare off, so enabling
-  /// Per-Channel RGB Flare seeds real measured values rather than zeros.
-  final Map<int, List<double>> _lastAutoFlareRGB = {};
-
-  /// Live diagnostic snapshot from the most recent render of the active negative, if available.
-  Map? get diagnostics {
-    final diag = ((_doc?.shownAnswer?['negativeMeasure'] as Map?)?['diagnostics']) as Map?;
-    final doc = _doc;
-    if (doc != null && diag != null && negative?['flare'] == null && negative?['flareRGB'] == null) {
-      final shares = diag['flareSharesRGB'] as List?;
-      if (shares != null && shares.length == 3) {
-        _lastAutoFlareRGB[doc.handle] = [
-          for (final v in shares) ((v as num?)?.toDouble() ?? 0.0).clamp(0.0, 0.02),
-        ];
-      }
-    }
-    return diag;
-  }
-
-  /// Switches anchor mode (`'filmBase'` vs `'backlight'`) and clears any previously sampled
-  /// `border` so a film rebate is never double-masked as bare lamp light (or vice versa).
-  void setBorderAnchor(String anchor) {
-    final current = negative;
-    if (current == null || borderAnchorOf(current) == anchor) return;
-    read({'borderAnchor': anchor == 'filmBase' ? null : anchor, 'border': null});
-  }
-
-  /// Toggles automatic holder flare measurement; caches last auto-measured RGB shares before
-  /// switching to manual so Per-Channel RGB Flare can seed from them.
-  void setMeasureFlare(bool measured) {
-    if (!measured) {
-      // Trigger cache capture from current diagnostics before clearing auto mode.
-      final d = diagnostics;
-      final doc = _doc;
-      final shares = d?['flareSharesRGB'] as List?;
-      if (doc != null && shares != null && shares.length == 3) {
-        _lastAutoFlareRGB[doc.handle] = [
-          for (final v in shares) ((v as num?)?.toDouble() ?? 0.0).clamp(0.0, 0.02),
-        ];
-      }
-      final seed = _lastAutoFlareRGB[_doc?.handle];
-      final scalar = seed != null ? (seed[0] + seed[1] + seed[2]) / 3.0 : 0.0;
-      read({'flare': scalar.clamp(0.0, 0.02), 'flareRGB': null});
-    } else {
-      read({'flare': null, 'flareRGB': null});
-    }
-  }
-
-  /// Toggles Per-Channel RGB Flare, seeding from cached auto-measured RGB shares when available.
-  void setPerChannelFlare(bool rgbOn) {
-    final current = negative;
-    if (current == null) return;
-    if (rgbOn) {
-      final base = (current['flare'] as num?)?.toDouble().clamp(0.0, 0.02) ?? 0.0;
-      final cached = _lastAutoFlareRGB[_doc?.handle];
-      final start = (cached != null && cached.any((v) => v > 1e-5)) ? List<double>.from(cached) : [base, base, base];
-      read({'flare': null, 'flareRGB': start});
-    } else {
-      final rgb = current['flareRGB'] as List?;
-      final avg = (rgb != null && rgb.length == 3)
-          ? (((rgb[0] as num).toDouble() + (rgb[1] as num).toDouble() + (rgb[2] as num).toDouble()) / 3.0)
-          : 0.0;
-      read({'flare': avg.clamp(0.0, 0.02), 'flareRGB': null});
-    }
+    editor.patch({'negative': {...current, 'flare': value}}, group: 'negative-flare');
   }
 
   /// Density Strength while its slider moves: what every density over the clear film is
@@ -420,50 +179,6 @@ class NegativeScans {
     if (current == null) return;
     editor.patch({'negative': {...current, 'density': value == 1 ? null : value}},
         group: 'negative-density');
-  }
-
-  /// Color Noise reduction (`0..1`) while its slider moves.
-  void setChromaDenoise(double value) {
-    final current = negative;
-    if (current == null) return;
-    final clamped = value.clamp(0.0, 1.0);
-    editor.patch(
-      {'negative': {...current, 'chromaDenoise': clamped <= 0.001 ? 0.0 : clamped}},
-      group: 'negative-chroma-denoise',
-    );
-  }
-
-  /// Grain Smoothing (`0..1`) while its slider moves. `0` (off) is stored as null.
-  void setLumaDenoise(double value) {
-    final current = negative;
-    if (current == null) return;
-    final clamped = value.clamp(0.0, 1.0);
-    editor.patch(
-      {'negative': {...current, 'lumaDenoise': clamped <= 0.001 ? null : clamped}},
-      group: 'negative-luma-denoise',
-    );
-  }
-
-  /// Detail Preservation (`0..1`, default `0.5`) while its slider moves. `0.5` is stored as null.
-  void setDenoiseDetail(double value) {
-    final current = negative;
-    if (current == null) return;
-    final clamped = value.clamp(0.0, 1.0);
-    editor.patch(
-      {'negative': {...current, 'denoiseDetail': (clamped - 0.5).abs() < 0.001 ? null : clamped}},
-      group: 'negative-denoise-detail',
-    );
-  }
-
-  /// Noise Size (`0..1`, default `0.5`) while its slider moves. `0.5` is stored as null.
-  void setDenoiseSize(double value) {
-    final current = negative;
-    if (current == null) return;
-    final clamped = value.clamp(0.0, 1.0);
-    editor.patch(
-      {'negative': {...current, 'denoiseSize': (clamped - 0.5).abs() < 0.001 ? null : clamped}},
-      group: 'negative-denoise-size',
-    );
   }
 
   /// Whether the shown negative is read through its scan's light and camera (`readsModel`).
@@ -515,11 +230,8 @@ class NegativeScans {
   /// Whether a click on the photograph picks something for the reading.
   bool get sampling => picking != null;
 
-  bool get _pickingBase => picking == 'border' || picking == 'borderArea';
-
   void setPicking(String? what) {
     if (picking == what) return;
-    final wasBase = _pickingBase;
     // One tool has the photograph at a time.
     if (what != null && selectingArea) {
       selectingArea = false;
@@ -527,9 +239,6 @@ class NegativeScans {
       editor.renderer?.schedule();
     }
     picking = what;
-    // Picking Clear Film or Backlight reveals the uncropped negative scan so rebates, sprocket
-    // holes, and empty carrier lamp light are visible and directly tappable.
-    if (wasBase != _pickingBase) editor.renderer?.schedule();
     editor.notify();
   }
 
@@ -579,31 +288,19 @@ class NegativeScans {
       'original': true,
     };
     try {
-      final isNeutralPick = what == 'neutral' || what == 'shadowNeutral';
       final answer = await engine.call(
-          isNeutralPick ? 'negativeSampleNeutral' : 'negativeSampleFilmBase',
+          what == 'neutral' ? 'negativeSampleNeutral' : 'negativeSampleFilmBase',
           {'render': request, ...where});
       final sampled = [for (final v in answer.value as List) (v as num).toDouble()];
       // The photograph or its edit moved on while the engine looked.
       if (picking != what || editor.active != doc || !identical(doc.edit, edit)) return;
-      if (what == 'border' &&
-          borderAnchorOf(negative) == 'backlight' &&
-          sampled.length == 3 &&
-          sampled.every((v) => v >= 0.995)) {
-        editor
-          ..error = 'Backlight sample is sensor-clipped in all channels. Pick a non-saturated lamp area or switch to Clear Film.'
-          ..notify();
-        return;
-      }
-      final wasBase = _pickingBase;
       picking = null;
       // A neutral picked on a frame is the frame's own: a frame balanced on its roll is
       // balanced on itself from here, still with its roll's contrast.
       read({
         what == 'borderArea' ? 'border' : what: sampled,
-        if (isNeutralPick && balanceOf(negative) == 'roll') 'balance': 'frame',
+        if (what == 'neutral' && balanceOf(negative) == 'roll') 'balance': 'frame',
       });
-      if (wasBase) editor.renderer?.schedule();
     } catch (e) {
       if (editor.active == doc) {
         editor
@@ -681,12 +378,10 @@ class NegativeScans {
 
   /// Use on Every Frame of the Roll: the shown frame's picture area on each frame of its roll
   /// that is turned as it is, a holder showing every frame of a roll in one place. The shown
-  /// frame is left as it is; the others take it in their histories (and closed phone-gallery roll
-  /// frames keep it in their saved edits).
+  /// frame is left as it is; the others take it in their histories.
   void areaOnRoll() {
     final area = pickedArea, shown = editor.active;
     if (area == null || shown == null) return;
-    final areaValue = cropJson(area);
     bool turnedAlike(Json a, Json b) =>
         ((a['rotation'] as num?) ?? 0) == ((b['rotation'] as num?) ?? 0) &&
         (a['flip'] == true) == (b['flip'] == true);
@@ -696,94 +391,22 @@ class NegativeScans {
       final h = doc.history;
       h.past.add(h.present);
       h.future.clear();
-      h.present = copyEdit(h.present)..['negative'] = {...before, 'area': areaValue};
+      h.present = copyEdit(h.present)..['negative'] = {...before, 'area': cropJson(area)};
       h.group = null;
-      editor.keptEdits.keep(doc);
-    }
-    final shownReading = ((shown.edit['negative'] as Map?)?['reading'] as num?)?.toInt() ?? 2;
-    for (final entry in _closedGalleryRollEntries) {
-      final identity = entry.identity;
-      if (identity == null) continue;
-      final start = editor.keptEdits.startingEdit(identity, entry.stock ?? shown.edit['stock'] as String?);
-      final edit = start.saved
-          ? copyEdit(start.edit)
-          : startingEdit(start.edit, {'reading': shownReading}, null);
-      final before = edit['negative'] as Json?;
-      if (before == null || !turnedAlike(edit, shown.edit)) continue;
-      edit['negative'] = {...before, 'area': areaValue};
-      editor.keptEdits.keepEdit(identity, edit);
-      editor.gallery.markEntryEdited(entry, edit);
     }
     editor.notify();
-  }
-
-  /// Whether the Negative panel's film is the whole roll's or the shown frame's alone: a way
-  /// of working, kept while the editor is open.
-  bool filmOnWholeRoll = false;
-
-  /// This Frame or Whole Roll, in the Negative panel. Whole Roll puts the shown frame's film on
-  /// each other frame of its roll, and so does every film chosen after it.
-  void setFilmOnWholeRoll(bool whole) {
-    filmOnWholeRoll = whole;
-    if (whole) filmOnRoll();
-    editor.notify();
-  }
-
-  /// The shown frame's film on each other frame of its roll that is read as another.
-  void filmOnRoll() {
-    if (negative == null) return;
-    final stock = editor.edit['stock'] as String?, film = editor.stockById(stock);
-    _changeRoll(rollOf(editor.active?.path), (edit) {
-      if (edit['stock'] == stock) return null;
-      return copyEdit(edit)
-        ..['stock'] = stock
-        ..['medium'] = mediumOnFilm(edit, film);
-    });
-  }
-
-  /// Whether Scan Setup is the whole roll's or the shown frame's alone.
-  bool setupOnWholeRoll = false;
-
-  /// This Frame or Whole Roll, in Scan Setup. Whole Roll puts what took the shown frame's scan,
-  /// the light behind it and its light frame on each other frame of its roll read the same way,
-  /// and so does every change to them after it.
-  void setSetupOnWholeRoll(bool whole) {
-    setupOnWholeRoll = whole;
-    if (whole) setupOnRoll();
-    editor.notify();
-  }
-
-  void setupOnRoll() {
-    final current = negative;
-    if (current == null) return;
-    final from = Json.of(current);
-    _changeRoll(rollOf(editor.active?.path), (edit) {
-      final after = withScanSetup(edit['negative'] as Json, from);
-      return after == null ? null : (copyEdit(edit)..['negative'] = after);
-    });
-  }
-
-  /// A change to Scan Setup: the shown frame's, and the roll's while it is the whole roll's.
-  void readSetup(Json change) {
-    read(change);
-    if (setupOnWholeRoll) setupOnRoll();
   }
 
   /// The develops of the shown picture while its area is picked: the whole frame, cropless, as
   /// the crop tool shows it, so the corners lie where the scan shows them.
-  Json _areaOptions(PhotoDocument doc) {
-    final uncroppedBase = _pickingBase && doc == _doc;
-    if ((!selectingArea || doc != _areaDoc) && !uncroppedBase) {
-      return const <String, dynamic>{};
-    }
-    return {
-      'cropMode': true,
-      if (uncroppedBase) 'original': true,
-      'edit': copyEdit(doc.edit)
-        ..['crop'] = fullCrop()
-        ..['ratio'] = 'free',
-    };
-  }
+  Json _areaOptions(PhotoDocument doc) => !selectingArea || doc != _areaDoc
+      ? const <String, dynamic>{}
+      : {
+          'cropMode': true,
+          'edit': copyEdit(doc.edit)
+            ..['crop'] = fullCrop()
+            ..['ratio'] = 'free',
+        };
 
   // ── Light frames ────────────────────────────────────────────────────────────────────────
 
@@ -834,7 +457,7 @@ class NegativeScans {
           : await engine.call(
               'negativeAddLightFrame', {'name': file.name}, await file.read!());
       await _loadLightFrames();
-      readSetup({'lightFrame': answer.json['id']});
+      read({'lightFrame': answer.json['id']});
     } catch (e) {
       editor
         ..error = '$e'
@@ -847,7 +470,7 @@ class NegativeScans {
     if (engine == null || id == null) return;
     await engine.call('negativeRemoveLightFrame', {'id': id});
     await _loadLightFrames();
-    readSetup({'lightFrame': null});
+    read({'lightFrame': null});
   }
 
   // ── The roll ────────────────────────────────────────────────────────────────────────────
@@ -863,26 +486,6 @@ class NegativeScans {
     ];
   }
 
-  /// How many frames the shown frame's roll has in the strip, open or waiting to be opened.
-  int get rollSize =>
-      rollFrames.length + editor.strip.items.where((i) => i.waiting && i.negative).length;
-
-  /// Closed phone-gallery frames on the shown frame's roll (not currently open in the strip).
-  List<GalleryEntry> get _closedGalleryRollEntries {
-    if (negative == null) return const [];
-    final entries = editor.gallery.rollEntriesOf(editor.active);
-    if (entries.isEmpty) return const [];
-    final open = rollFrames;
-    return [
-      for (final e in entries)
-        if (!open.any((d) => editor.gallery.entryOf(d) == e || d.path == editor.gallery.pathOf(e)))
-          e,
-    ];
-  }
-
-  /// Total frames on the shown frame's roll, including closed frames in the phone gallery.
-  int get rollFrameCount => negative == null ? 0 : rollFrames.length + _closedGalleryRollEntries.length;
-
   /// Measure Roll's progress, null while it is not measuring.
   RollProgress? measuring;
   bool _cancelMeasure = false;
@@ -892,22 +495,18 @@ class NegativeScans {
 
   /// Develops each frame small for what it measures, and keeps what the roll's frames share
   /// with every frame's edit: the shown one as an undoable change, the others in their
-  /// histories, and closed phone-gallery frames in their kept edits. `quiet` says nothing of a
-  /// roll that could not be measured, which leaves each frame on its own.
+  /// histories. `quiet` says nothing of a roll that could not be measured, which leaves each
+  /// frame on its own.
   Future<void> measureRoll({bool quiet = false}) async {
     final docs = rollFrames;
-    final closed = _closedGalleryRollEntries;
-    final total = docs.length + closed.length;
-    if (total < 2 || measuring != null) return;
+    if (docs.length < 2 || measuring != null) return;
     _cancelMeasure = false;
-    measuring = RollProgress(0, total);
+    measuring = RollProgress(0, docs.length);
     editor.notify();
     try {
       final measures = <Map?>[];
-      final resolvedClosed = <({GalleryEntry entry, String? identity, Json? edit})>[];
       String? failure;
-      var done = 0;
-      for (final doc in docs) {
+      for (final (index, doc) in docs.indexed) {
         if (_cancelMeasure) return;
         if (doc.edit['negative'] != null) {
           try {
@@ -917,23 +516,7 @@ class NegativeScans {
             measures.add(null);
           }
         }
-        done++;
-        measuring = RollProgress(done, total);
-        editor.notify();
-      }
-      for (final entry in closed) {
-        if (_cancelMeasure) return;
-        try {
-          final measured = await _measureGalleryEntry(entry);
-          measures.add(measured.measure);
-          resolvedClosed.add((entry: entry, identity: measured.identity, edit: measured.edit));
-        } catch (e) {
-          failure ??= '${entry.name}: $e';
-          measures.add(null);
-          resolvedClosed.add((entry: entry, identity: entry.identity, edit: null));
-        }
-        done++;
-        measuring = RollProgress(done, total);
+        measuring = RollProgress(index + 1, docs.length);
         editor.notify();
       }
       if (_cancelMeasure) return;
@@ -947,8 +530,7 @@ class NegativeScans {
                 'holder, or measure a roll with more frames.';
         return;
       }
-      _applyRoll(rollOf(docs.isNotEmpty ? docs.first.path : editor.active?.path), roll);
-      _applyRollToGallery(resolvedClosed, roll);
+      _applyRoll(docs, roll);
     } finally {
       measuring = null;
       editor.notify();
@@ -959,13 +541,12 @@ class NegativeScans {
 
   /// What a frame measures for its roll, from a small develop of it (`negativeMeasure`): its
   /// densest end, its average, its clear film and the rises across its tonal steps.
-  Future<Map?> _measure(PhotoDocument doc) => _measureHandle(doc.handle, doc.edit);
-
-  Future<Map?> _measureHandle(int handle, Json edit) async {
+  Future<Map?> _measure(PhotoDocument doc) async {
+    final edit = doc.edit;
     final request = {
       ...renderRequest(
         catalogue: editor.catalogue,
-        handle: handle,
+        handle: doc.handle,
         edit: thumbnailEdit(edit, edit['stock'] as String?),
         stock: editor.stockById(edit['stock'] as String?),
         maxEdge: _measureEdge,
@@ -983,77 +564,34 @@ class NegativeScans {
     }
   }
 
-  /// Temporarily imports a closed gallery roll frame to measure it, then releases its engine handle.
-  Future<({Map? measure, String? identity, Json? edit})> _measureGalleryEntry(GalleryEntry entry) async {
-    final engine = _engine;
-    if (engine == null || !engine.opensPaths || !editor.gallery.hasFile(entry)) {
-      return (measure: null, identity: entry.identity, edit: null);
-    }
-    final path = editor.gallery.pathOf(entry);
-    final imported = (await engine.call('importPath', {'path': path, 'negative': true})).json;
-    final handle = (imported['handle'] as num).toInt();
-    try {
-      final identity = entry.identity ?? imported['identity'] as String?;
-      final start = editor.keptEdits.startingEdit(identity, entry.stock ?? editor.edit['stock'] as String?);
-      final edit = start.saved
-          ? start.edit
-          : startingEdit(start.edit, imported['negative'] as Json?, null);
-      if (edit['negative'] == null) {
-        return (measure: null, identity: identity, edit: edit);
-      }
-      final measure = await _measureHandle(handle, edit);
-      return (measure: measure, identity: identity, edit: edit);
-    } finally {
-      await engine.call('release', {'handle': handle});
-    }
-  }
-
-  /// Sets what the roll measured, or nothing, on every frame of `roll`.
-  void _applyRoll(String? roll, Json? measured) => _changeRoll(roll, (edit) {
-        final before = edit['negative'] as Json;
-        if (jsonEncode(before['roll']) == jsonEncode(measured)) return null;
-        return copyEdit(edit)..['negative'] = {...before, 'roll': measured};
-      }, shown: true);
-
-  /// Sets `roll` (or null) on closed phone-gallery frames via their kept edits.
-  void _applyRollToGallery(
-      List<({GalleryEntry entry, String? identity, Json? edit})> entries, Json? roll) {
-    for (final item in entries) {
-      final identity = item.identity ?? item.entry.identity;
-      if (identity == null) continue;
-      Json? base = item.edit;
-      if (base == null) {
-        final start = editor.keptEdits.startingEdit(
-            identity, item.entry.stock ?? editor.edit['stock'] as String?);
-        if (!start.saved) continue;
-        base = start.edit;
-      }
-      final before = base['negative'] as Json?;
+  /// Sets what the roll measured, or nothing, on every frame of `docs`.
+  void _applyRoll(List<PhotoDocument> docs, Json? roll) {
+    for (final doc in docs) {
+      final before = doc.edit['negative'] as Json?;
       if (before == null) continue;
-      final updated = copyEdit(base)..['negative'] = {...before, 'roll': roll};
-      editor.keptEdits.keepEdit(identity, updated);
-      editor.gallery.markEntryEdited(item.entry, updated);
+      final after = {...before, 'roll': roll};
+      if (doc == editor.active) {
+        editor.change({'negative': after});
+        continue;
+      }
+      final h = doc.history;
+      h.past.add(h.present);
+      h.future.clear();
+      h.present = copyEdit(h.present)..['negative'] = after;
+      h.group = null;
     }
+    editor.notify();
   }
 
   /// Balance Every Frame Alone: every frame of the roll back on its own balance.
   void clearRoll() {
-    if (rollFrames.isNotEmpty) _applyRoll(rollOf(editor.active?.path), null);
-    final closed = _closedGalleryRollEntries;
-    if (closed.isNotEmpty) {
-      _applyRollToGallery(
-        [for (final e in closed) (entry: e, identity: e.identity, edit: null)],
-        null,
-      );
-    }
+    final docs = rollFrames;
+    if (docs.isNotEmpty) _applyRoll(docs, null);
   }
 
-  /// Clear Picked Neutral(s): the frame back on what it is balanced on without them, its roll once
+  /// Clear Picked Neutral: the frame back on what it is balanced on without one, its roll once
   /// measured.
-  void clearNeutral() => read({'neutral': null, 'shadowNeutral': null, 'balance': null});
-
-  /// Clears only the shadow neutral while keeping the primary neutral.
-  void clearShadowNeutral() => read({'shadowNeutral': null});
+  void clearNeutral() => read({'neutral': null, 'balance': null});
 
   /// Balance This Frame Alone.
   void unrollFrame() {
