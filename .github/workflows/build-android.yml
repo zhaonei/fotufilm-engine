@@ -1,0 +1,215 @@
+name: Build Android APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "Sources/**"
+      - "flutter/**"
+      - "tools/**"
+      - "Package.swift"
+      - "version.env"
+      - ".github/workflows/build-android.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      FOTUFILM_SOURCE_BUILD: "1"
+      FOTUFILM_ANDROID_API: "28"
+      FOTUFILM_AOT_JOBS: "4"
+      FOTUFILM_BUILD_JOBS: "4"
+
+    steps:
+      - name: Check out the repository and Halide
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Remove unused runner payloads
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: true
+          android: false
+          dotnet: true
+          haskell: true
+          large-packages: true
+          swap-storage: true
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up the Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: "platform-tools platforms;android-36 build-tools;36.0.0"
+          accept-android-sdk-licenses: true
+
+      - name: Cache the Android NDK
+        uses: actions/cache@v4
+        with:
+          path: /usr/local/lib/android/sdk/ndk/27.2.12479018
+          key: android-ndk-27.2.12479018
+
+      - name: Install the Android NDK on a cache miss
+        run: |
+          if [[ ! -d "$ANDROID_HOME/ndk/27.2.12479018" ]]; then
+            sdkmanager "ndk;27.2.12479018"
+          fi
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+
+      - name: Install Linux build dependencies and LLVM 21
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build pkg-config rsync unzip curl ca-certificates gnupg \
+            libvulkan-dev libxml2-dev libffi-dev zlib1g-dev libzstd-dev \
+            libssl-dev libdrm-dev libx11-dev libxext-dev \
+            libedit2 libsqlite3-0 libncurses6 libpython3.12
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key \
+            | sudo gpg --dearmor -o /etc/apt/trusted.gpg.d/apt.llvm.org.gpg
+          echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-21 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm-21.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            llvm-21-dev clang-21 lld-21 libclang-21-dev liblld-21-dev
+          echo "LLVM_ROOT=/usr/lib/llvm-21" >> "$GITHUB_ENV"
+
+      - name: Cache the Swift 6.3.3 toolchain
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/swift-6.3.3
+          key: swift-6.3.3-ubuntu24.04
+
+      - name: Install Swift 6.3.3 for Linux
+        run: |
+          set -euo pipefail
+          SWIFT_ROOT="$RUNNER_TEMP/swift-6.3.3"
+          if [[ ! -x "$SWIFT_ROOT/usr/bin/swiftc" ]]; then
+            rm -rf "$SWIFT_ROOT"
+            mkdir -p "$SWIFT_ROOT"
+            curl -fsSL \
+              https://download.swift.org/swift-6.3.3-release/ubuntu2404/swift-6.3.3-RELEASE/swift-6.3.3-RELEASE-ubuntu24.04.tar.gz \
+              -o /tmp/swift-6.3.3.tar.gz
+            tar xzf /tmp/swift-6.3.3.tar.gz -C "$SWIFT_ROOT" --strip-components=1
+            rm -f /tmp/swift-6.3.3.tar.gz
+          fi
+          echo "$SWIFT_ROOT/usr/bin" >> "$GITHUB_PATH"
+          echo "SWIFT_TOOLCHAIN=$SWIFT_ROOT" >> "$GITHUB_ENV"
+          "$SWIFT_ROOT/usr/bin/swift" --version
+
+      - name: Cache the Swift Android SDK
+        uses: actions/cache@v4
+        with:
+          path: |
+            /home/runner/.swiftpm/swift-sdks
+            /home/runner/.config/swiftpm/swift-sdks
+            /home/runner/.local/share/swiftpm/swift-sdks
+          key: swift-android-sdk-6.3.3
+
+      - name: Install the matching Swift SDK for Android
+        run: |
+          set -euo pipefail
+          if ! find "$HOME" -maxdepth 6 -type d \
+            -name 'swift-6.3.3-RELEASE*android*.artifactbundle' \
+            2>/dev/null | grep -q .; then
+            swift sdk install \
+              https://download.swift.org/swift-6.3.3-release/android-sdk/swift-6.3.3-RELEASE/swift-6.3.3-RELEASE_android.artifactbundle.tar.gz \
+              --checksum d160cc3206dd1886dae3fef2337af5e25ec034692cd0ec225721c56cc69da7f5
+          fi
+          swift sdk list || true
+          BUNDLE="$(find "$HOME" -maxdepth 6 -type d \
+            -name 'swift-6.3.3-RELEASE*android*.artifactbundle' \
+            2>/dev/null | head -1)"
+          if [[ -z "$BUNDLE" ]]; then
+            echo "Swift SDK bundle not found under $HOME" >&2
+            find "$HOME" -maxdepth 5 -type d -name '*.artifactbundle' 2>/dev/null | head -20 >&2
+            exit 1
+          fi
+          mkdir -p "$HOME/.swiftpm/swift-sdks"
+          TARGET="$HOME/.swiftpm/swift-sdks/$(basename "$BUNDLE")"
+          if [[ "$BUNDLE" != "$TARGET" ]]; then
+            rm -rf "$TARGET"
+            ln -s "$BUNDLE" "$TARGET"
+          fi
+          echo "SWIFT_SDK=$(basename "$BUNDLE" .artifactbundle)" >> "$GITHUB_ENV"
+          (cd "$BUNDLE/swift-android" \
+            && ANDROID_NDK_HOME="$ANDROID_NDK_HOME" bash scripts/setup-android-sdk.sh)
+          SWIFTC="$(readlink -f "$(command -v swiftc)")"
+          echo "SWIFT_TOOLCHAIN=$(dirname "$(dirname "$(dirname "$SWIFTC")")")" >> "$GITHUB_ENV"
+
+      - name: Cache patched Halide
+        uses: actions/cache@v4
+        with:
+          path: build/halide-linux-install
+          key: halide-21-${{ hashFiles('third_party/Halide/CMakeLists.txt', 'tools/build-halide-linux.sh', 'tools/halide-*.patch') }}
+
+      - name: Build patched Halide
+        run: |
+          set -euo pipefail
+          export HALIDE_ROOT="$PWD/build/halide-linux-install"
+          if [[ ! -f "$HALIDE_ROOT/lib/libHalide.so" ]]; then
+            tools/build-halide-linux.sh build/halide-linux-build "$HALIDE_ROOT"
+          fi
+          echo "HALIDE_ROOT=$HALIDE_ROOT" >> "$GITHUB_ENV"
+
+      - name: Cache Android codecs
+        uses: actions/cache@v4
+        with:
+          path: build/android-deps
+          key: codecs-${{ hashFiles('tools/build-android-codecs.sh') }}
+
+      - name: Cache Android AOT kernels
+        uses: actions/cache@v4
+        with:
+          path: build/halide-android-arm64
+          key: android-aot-${{ hashFiles('Sources/FotufilmHalide/**', 'tools/generate-halide-aot-android.sh', 'tools/generate_halide_ios.cpp', 'third_party/Halide/CMakeLists.txt') }}
+
+      - name: Set up Node for the Flutter asset staging
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: "3.50.0"
+          channel: stable
+          cache: true
+
+      - name: Cache Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ hashFiles('flutter/android/**/*.gradle*', 'flutter/android/gradle/wrapper/gradle-wrapper.properties') }}
+
+      - name: Build the APK
+        run: |
+          set -euo pipefail
+          export ANDROID_HOME="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          export ANDROID_NDK_HOME
+          export SWIFT_TOOLCHAIN SWIFT_SDK HALIDE_ROOT LLVM_ROOT
+          flutter/build-android.sh
+
+      - name: Upload the APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Fotufilm-android-apk
+          path: build/flutter-host/Fotufilm.apk
+          if-no-files-found: error

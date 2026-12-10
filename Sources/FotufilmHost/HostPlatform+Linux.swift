@@ -12,6 +12,9 @@ extension HostPlatform {
     static var linux: HostPlatform {
         var platform = HostPlatform()
         platform.developer = HalideGPUDeveloper()
+        #if os(Android)
+        platform.resampler = LanczosResampler()
+        #endif
         #if canImport(CFotufilmCodecs)
         platform.decoder = PortableImageDecoder()
         platform.scans = PortableScanDecoder()
